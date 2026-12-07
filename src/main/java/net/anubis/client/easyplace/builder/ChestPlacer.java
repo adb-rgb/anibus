@@ -8,6 +8,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.ChestType;
@@ -35,15 +36,22 @@ final class ChestPlacer {
         return new ChestPlacer(target, target.below(), Direction.UP, false);
     }
 
-    static ChestPlacer partner(BlockPos first, BlockState firstState) {
-        Direction facing = firstState.getValue(ChestBlock.FACING);
-        Direction side = facing.getAxis() == Direction.Axis.Z ? Direction.EAST : Direction.SOUTH;
+    static ChestPlacer partner(BlockPos first, BlockState firstState, Level level) {
+        Direction side = partnerSide(first, firstState, level);
         return new ChestPlacer(first.relative(side), first, side, true);
     }
 
-    static BlockPos partnerSpot(BlockPos first, BlockState firstState) {
+    static BlockPos partnerSpot(BlockPos first, BlockState firstState, Level level) {
+        return first.relative(partnerSide(first, firstState, level));
+    }
+
+    private static Direction partnerSide(BlockPos first, BlockState firstState, Level level) {
         Direction facing = firstState.getValue(ChestBlock.FACING);
-        return first.relative(facing.getAxis() == Direction.Axis.Z ? Direction.EAST : Direction.SOUTH);
+        Direction preferred = facing.getClockWise();
+        Direction other = preferred.getOpposite();
+        return level.getBlockState(first.relative(preferred)).canBeReplaced() || !level.getBlockState(first.relative(other)).canBeReplaced()
+            ? preferred
+            : other;
     }
 
     BlockPos target() {

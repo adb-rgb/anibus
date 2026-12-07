@@ -1,5 +1,6 @@
 package com.example.client.mixin;
 
+import net.anubis.client.easyplace.builder.Breaker;
 import net.anubis.client.module.impl.combat.AutoCityModule;
 import net.anubis.client.module.impl.combat.bot.CrystalBotModule;
 import net.fabricmc.api.EnvType;
@@ -19,7 +20,7 @@ public abstract class MixinAutoCityMinecraft {
         cancellable = true
     )
     private void anubis$autoCityContinueAttack(boolean down, CallbackInfo ci) {
-        if (AutoCityModule.mining() || CrystalBotModule.digging()) {
+        if (AutoCityModule.mining() || CrystalBotModule.digging() || Breaker.mining()) {
             ci.cancel();
         }
     }

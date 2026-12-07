@@ -238,10 +238,11 @@ public final class CoordinatorServer {
         }
 
         private String setup(String player) {
-            if (this.setupDone) {
+            if (this.setupDone && !this.chests.isEmpty()) {
                 return "DONE";
             }
 
+            this.setupDone = false;
             if (this.setupOwner == null || this.setupOwner.equals(player)) {
                 this.setupOwner = player;
                 log(this.name + ": " + player + " is setting up the shared storage");
@@ -266,7 +267,7 @@ public final class CoordinatorServer {
                 return "ERR usage: CHEST <x,y,z>";
             }
 
-            this.chests.putIfAbsent(args[0], "54|");
+            this.chests.putIfAbsent(args[0], "54|?");
             log(this.name + ": " + player + " registered shared chest " + args[0]);
             return "OK";
         }

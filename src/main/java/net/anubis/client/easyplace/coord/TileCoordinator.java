@@ -234,7 +234,7 @@ public final class TileCoordinator {
         DONE
     }
 
-    public record SharedChest(BlockPos pos, int free, Map<String, Integer> stock) {
+    public record SharedChest(BlockPos pos, int free, Map<String, Integer> stock, boolean known) {
     }
 
     private static final long STORAGE_REFRESH_TICKS = 100L;
@@ -280,7 +280,8 @@ public final class TileCoordinator {
             String[] fields = parts[i].split("\\|", -1);
             String[] xyz = fields[0].split(",");
             Map<String, Integer> stock = new HashMap<>();
-            if (fields.length > 2 && !fields[2].isEmpty()) {
+            boolean known = !(fields.length > 2 && fields[2].equals("?"));
+            if (known && fields.length > 2 && !fields[2].isEmpty()) {
                 for (String entry : fields[2].split(",")) {
                     int eq = entry.lastIndexOf('=');
                     if (eq > 0) {
@@ -293,7 +294,8 @@ public final class TileCoordinator {
                 new SharedChest(
                     new BlockPos(Integer.parseInt(xyz[0]), Integer.parseInt(xyz[1]), Integer.parseInt(xyz[2])),
                     fields.length > 1 && !fields[1].isEmpty() ? Integer.parseInt(fields[1]) : 0,
-                    stock
+                    stock,
+                    known
                 )
             );
         }
@@ -312,7 +314,7 @@ public final class TileCoordinator {
             return Setup.BUSY;
         }
 
-        if (this.storageReady) {
+        if (this.storageReady()) {
             return Setup.DONE;
         }
 
@@ -335,7 +337,7 @@ public final class TileCoordinator {
 
             if (reply.equals("DONE")) {
                 this.refreshStorageSoon();
-                return Setup.DONE;
+                return Setup.BUSY;
             }
 
             this.setupOwner = reply.startsWith("BUSY ") ? reply.substring(5).trim() : null;
@@ -388,7 +390,7 @@ public final class TileCoordinator {
 
         for (int i = 0; i < this.chests.size(); i++) {
             if (this.chests.get(i).pos().equals(pos)) {
-                this.chests.set(i, new SharedChest(pos, free, stock));
+                this.chests.set(i, new SharedChest(pos, free, stock, true));
             }
         }
     }
@@ -397,6 +399,12 @@ public final class TileCoordinator {
         String key = BuiltInRegistries.ITEM.getKey(item).toString();
         for (SharedChest chest : this.chests) {
             if (chest.stock().getOrDefault(key, 0) > 0 && !skip.test(chest.pos().asLong())) {
+                return chest.pos();
+            }
+        }
+
+        for (SharedChest chest : this.chests) {
+            if (!chest.known() && !skip.test(chest.pos().asLong())) {
                 return chest.pos();
             }
         }
