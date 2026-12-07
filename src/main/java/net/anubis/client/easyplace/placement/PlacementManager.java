@@ -60,8 +60,6 @@ public final class PlacementManager {
     private final Map<Long, Integer> failsAt = new HashMap<>();
     private boolean reaimed;
     private boolean turning;
-    private int turnTicks;
-    private float turnSpeed = 1.0F;
     private float turnYaw;
     private float turnPitch;
     private final Random hand = new Random();
@@ -449,8 +447,6 @@ public final class PlacementManager {
         this.turnYaw = yaw;
         this.turnPitch = pitch;
         this.turning = true;
-        this.turnTicks = 0;
-        this.turnSpeed = 0.85F + this.hand.nextFloat() * 0.3F;
         this.state = PlacementState.WAIT_ROTATION;
     }
 
@@ -464,7 +460,7 @@ public final class PlacementManager {
             this.lastSentPitch = this.turnPitch;
             return true;
         } else {
-            float ease = Math.min(0.5F, 0.2F + 0.1F * ++this.turnTicks) * this.turnSpeed * (0.94F + this.hand.nextFloat() * 0.12F);
+            float ease = 0.42F * (0.85F + this.hand.nextFloat() * 0.3F);
             float yawStep = Math.abs(yawLeft) < 1.0F ? yawLeft : Mth.clamp(yawLeft * ease, -20.0F, 20.0F);
             float pitchStep = Math.abs(pitchLeft) < 1.0F ? pitchLeft : Mth.clamp(pitchLeft * ease, -20.0F, 20.0F);
             player.setYRot(player.getYRot() + yawStep);
