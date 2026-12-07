@@ -35,6 +35,8 @@ import net.anubis.client.module.ClientModule;
 import net.anubis.client.module.ModuleCategory;
 import net.anubis.client.module.ModuleRegistry;
 import net.anubis.client.module.impl.donutmacros.AhPurchase;
+import net.anubis.client.easyplace.coord.TileCoordinator;
+import net.anubis.client.easyplace.util.SmoothView;
 import net.anubis.client.module.impl.donutmacros.DonutSell;
 import net.anubis.client.module.setting.BooleanSetting;
 import net.anubis.client.module.setting.NumberSetting;
@@ -55,12 +57,15 @@ import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.LiquidBlockContainer;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.ObserverBlock;
@@ -143,6 +148,34 @@ public final class SchematicBuilderModule extends ClientModule {
     private final BooleanSetting eat = this.addSetting("eat", new BooleanSetting("Eat When Hungry", true));
     private final NumberSetting tickDelay = this.addSetting("tick-delay", new NumberSetting("Tick Delay", 1.0F, 0.0F, 10.0F).step(1.0F));
     private final BooleanSetting chatFeedback = this.addSetting("chat-feedback", new BooleanSetting("Chat Feedback", true));
+    private final BooleanSetting coordinate = this.addSetting("coordinate", new BooleanSetting("Share Build With Other Instances", false));
+    private final StringSetting coordAddress = this.addSetting(
+        "coord-address", new StringSetting("Coordinator Address", "127.0.0.1:25599").hint("host:port of the Anubis coordinator")
+    );
+    private final StringSetting coordSession = this.addSetting(
+        "coord-session", new StringSetting("Coordinator Session", "build").hint("same name on every instance of this build")
+    );
+    private final NumberSetting coordTileSize = this.addSetting("coord-tile", new NumberSetting("Tile Size", 8.0F, 4.0F, 32.0F).step(1.0F));
+    private final BooleanSetting sharedStorage = this.addSetting("shared-storage", new BooleanSetting("Shared Chest Storage", true));
+    private final NumberSetting maxSharedChests = this.addSetting(
+        "shared-chests", new NumberSetting("Max Shared Large Chests", 4.0F, 1.0F, 12.0F).step(1.0F)
+    );
+    private StorageJob storageJob;
+    private ChestPlacer chestPlacer;
+    private List<BlockPos> storagePlan;
+    private final Set<Long> storageFailed = new HashSet<>();
+    private final Map<Long, Integer> storageFails = new HashMap<>();
+    private long storageRetryTick;
+    private static final int STORAGE_SEARCH = 10;
+    private static final int FLOW_REACH = 7;
+    private static final int FLOW_CELLS = 400;
+    private static final double CLOSE_ENOUGH = 2.5;
+    private static final double WALK_CLOSER_RANGE = 32.0;
+    private final Map<Long, Integer> closeTries = new HashMap<>();
+    private InventoryCompactor compactor;
+    private long nextTidyTick;
+    private long nextRoutineTidy;
+    private final TileCoordinator coord = new TileCoordinator();
     private final Minecraft mc = Minecraft.getInstance();
     private final PlacementManager placement = new PlacementManager(this.mc, (key, message, interval) -> {
         if (key.startsWith("missing-item-") || key.startsWith("unsupported-")) {
@@ -332,6 +365,18 @@ public final class SchematicBuilderModule extends ClientModule {
                     this.resetState();
                     this.snapshotInventory(this.mc.player);
                     this.placement.start();
+                    SmoothView.setEnabled(true);
+                    if (this.coordinate.get()) {
+                        try {
+                            this.coord.start(this.coordAddress.get(), this.coordSession.get(), this.mc.getUser().getName(), this.coordTileSize.getInt());
+                            this.say(ModuleChat.body().text("Sharing this build through the coordinator at " + this.coordAddress.get() + "."));
+                        } catch (RuntimeException e) {
+                            this.say(ModuleChat.body().warn("Bad Coordinator Address").text(", use host:port like 127.0.0.1:25599."));
+                            this.requestDisable();
+                            return;
+                        }
+                    }
+
                     this.walking = this.walk.get() && BaritoneCompat.canWalk();
                     if (this.walk.get() && !this.walking) {
                         this.say(ModuleChat.body().warn("Baritone not found").text(", walking with the builder's own planner."));
@@ -372,6 +417,23 @@ public final class SchematicBuilderModule extends ClientModule {
 
     @Override
     protected void onDisable() {
+        this.coord.stop();
+        SmoothView.setEnabled(false);
+        if (this.compactor != null) {
+            this.compactor.release(this.mc);
+            this.compactor = null;
+        }
+
+        if (this.storageJob != null) {
+            this.storageJob.close(this.mc);
+            this.storageJob = null;
+        }
+
+        if (this.chestPlacer != null) {
+            this.chestPlacer.release(this.mc);
+            this.chestPlacer = null;
+        }
+
         if (this.purchase != null) {
             this.purchase.cancel();
         }
@@ -439,6 +501,16 @@ public final class SchematicBuilderModule extends ClientModule {
         this.placing = false;
         this.purchase = null;
         this.purchaseItem = null;
+        this.storageJob = null;
+        this.chestPlacer = null;
+        this.storagePlan = null;
+        this.storageFailed.clear();
+        this.storageRetryTick = 0L;
+        this.storageFails.clear();
+        this.closeTries.clear();
+        this.compactor = null;
+        this.nextTidyTick = 0L;
+        this.nextRoutineTidy = 0L;
         this.sell = null;
         this.nextSellTick = 0L;
         this.climber = null;
@@ -788,6 +860,7 @@ public final class SchematicBuilderModule extends ClientModule {
         ClientLevel level = this.mc.level;
         if (player != null && level != null && this.mc.gameMode != null) {
             this.tick++;
+            this.coord.tick(this.tick, this.purchase != null);
             if (level != this.seenLevel) {
                 if (this.seenLevel != null) {
                     this.restartAfterRejoin();
@@ -801,7 +874,7 @@ public final class SchematicBuilderModule extends ClientModule {
                 if (!this.watchStall(player)) {
                     if (this.mc.screen instanceof AbstractSignEditScreen) {
                         this.mc.screen.onClose();
-                    } else if (this.mc.screen instanceof AbstractContainerScreen && this.purchase == null && this.sell == null && this.user == null) {
+                    } else if (this.mc.screen instanceof AbstractContainerScreen && this.purchase == null && this.sell == null && this.user == null && this.storageJob == null && this.compactor == null) {
                         if (tracing()) {
                             trace(
                                 "menu "
@@ -868,6 +941,31 @@ public final class SchematicBuilderModule extends ClientModule {
                         if (!this.sell.tick()) {
                             this.sell = null;
                             this.nextSellTick = this.tick + 200L;
+                            this.rescanSoon();
+                        }
+                    } else if (this.compactor != null) {
+                        this.placing = false;
+                        if (this.compactor.tick(this.mc) != InventoryCompactor.Result.RUNNING) {
+                            this.compactor = null;
+                            this.nextTidyTick = this.tick + 200L;
+                            this.rescanSoon();
+                        }
+                    } else if (this.storageJob != null) {
+                        this.placing = false;
+                        StorageJob.Result result = this.storageJob.tick(this.mc);
+                        if (result != StorageJob.Result.RUNNING) {
+                            this.finishStorageJob(result);
+                        }
+                    } else if (this.chestPlacer != null) {
+                        this.placing = false;
+                        ChestPlacer.Result result = this.chestPlacer.tick(this.mc);
+                        if (result != ChestPlacer.Result.RUNNING) {
+                            this.chestPlacer.release(this.mc);
+                            if (result == ChestPlacer.Result.FAILED) {
+                                this.walkFails.merge(this.chestPlacer.target().asLong(), 1, Integer::sum);
+                            }
+
+                            this.chestPlacer = null;
                             this.rescanSoon();
                         }
                     } else if (this.user != null) {
@@ -1309,6 +1407,35 @@ public final class SchematicBuilderModule extends ClientModule {
         }
 
         this.placedAtScan = this.placement.placedCount();
+        if (this.coord.active() && schematic != null && !boxes.isEmpty()) {
+            boxes = this.coord.restrict(level, schematic, boxes, player.position(), this.tick);
+            if (this.coord.allDone()) {
+                if (this.storageOn() && this.coord.storageReady() && !this.storageSurplus(player, true).isEmpty()) {
+                    this.scan = BuildScan.run(
+                        level, schematic, List.of(), pos -> false, pos -> false, this::liquidPending, this.latePhase, this.scaffold, this.craftersDone, false, false, false
+                    );
+                    return;
+                }
+
+                ModuleChat.Body body = ModuleChat.body().good("Shared build finished").text(", every tile is done.");
+                if (this.spent > 0L) {
+                    body.text(" Spent $").value(AhPurchase.money(this.spent)).text(".");
+                }
+
+                this.say(body);
+                this.scan = null;
+                this.requestDisable();
+                return;
+            }
+
+            if (boxes == null) {
+                this.scan = null;
+                this.placing = false;
+                this.feedback("coord-wait", this.coord.status(), 100);
+                return;
+            }
+        }
+
         if (schematic != null && !boxes.isEmpty()) {
             AABB body = player.getBoundingBox().inflate(0.05);
             this.scan = BuildScan.run(
@@ -1402,6 +1529,8 @@ public final class SchematicBuilderModule extends ClientModule {
     private void decide(ClientLevel level, LocalPlayer player) {
         if (this.armed) {
             this.endOfBuild(level, player);
+        } else if (this.setUpStorage(level, player) || this.storageHousekeeping(level, player)) {
+            return;
         } else {
             int layer = this.scan.layer;
             WorldSchematic shown = this.schematics.getSchematicWorld();
@@ -1494,6 +1623,8 @@ public final class SchematicBuilderModule extends ClientModule {
                                                         if (!this.walking || layer == Integer.MAX_VALUE || layer < feet || !this.goUp(level, player)) {
                                                             if (layer == Integer.MAX_VALUE) {
                                                                 this.endOfBuild(level, player);
+                                                            } else if (this.walkCloser(level, player, top)) {
+                                                                this.placing = false;
                                                             } else if (this.tick - this.lastStuckTick >= 60L) {
                                                                 this.lastStuckTick = this.tick;
                                                                 BuildScan.Cell stuck = this.nearestOpen(player, top);
@@ -1948,6 +2079,10 @@ public final class SchematicBuilderModule extends ClientModule {
                     }
 
                     if (room > 0) {
+                        if (this.storageOn() && this.withdrawFromStorage(player, item, Math.min(missing, room))) {
+                            return true;
+                        }
+
                         return this.startPurchase(item, Math.min(buyAmount(item, missing), room));
                     }
 
@@ -1973,6 +2108,10 @@ public final class SchematicBuilderModule extends ClientModule {
             this.requestDisable();
             return true;
         } else {
+            if (!this.coordLock(item)) {
+                return false;
+            }
+
             this.stopMoving();
             this.purchaseItem = item;
             this.purchaseNeed = this.mc.player == null ? amount : count(this.mc.player, item) + amount;
@@ -1997,6 +2136,8 @@ public final class SchematicBuilderModule extends ClientModule {
                     this.say(ModuleChat.body().warn("Max Total Spend reached").text(", stopping."));
                     this.requestDisable();
                     return true;
+                } else if (!this.coordLock(Items.GLASS)) {
+                    return false;
                 } else {
                     this.stopMoving();
                     this.purchaseItem = null;
@@ -2013,6 +2154,19 @@ public final class SchematicBuilderModule extends ClientModule {
         }
     }
 
+    private boolean coordLock(Item item) {
+        TileCoordinator.Lock lock = this.coord.lockItem(item, this.tick);
+        if (lock == TileCoordinator.Lock.BUSY) {
+            this.feedback(
+                "coord-lock",
+                this.coord.lockOwner() + " is buying " + new ItemStack(item).getHoverName().getString() + " right now, building on and buying later",
+                200
+            );
+        }
+
+        return lock == TileCoordinator.Lock.GRANTED;
+    }
+
     private long remainingBudget() {
         if (this.spendLimit <= 0L) {
             return 0L;
@@ -2026,6 +2180,7 @@ public final class SchematicBuilderModule extends ClientModule {
         AhPurchase.Status status = this.purchase.status();
         if (status != AhPurchase.Status.RUNNING) {
             this.spent = this.spent + this.purchase.spent();
+            this.coord.reportBought(this.purchaseItem != null ? this.purchaseItem : Items.GLASS, this.purchase.boughtItems());
             if (this.purchaseItem != null) {
                 this.bought.merge(this.purchaseItem, this.purchase.boughtItems(), Integer::sum);
             } else {
@@ -2184,7 +2339,8 @@ public final class SchematicBuilderModule extends ClientModule {
                     && (this.scan.layer == Integer.MAX_VALUE || liquidx.pos().getY() < this.scan.layer)
                     && this.liquidPending(liquidx.pos())
                     && schematic != null
-                    && walledIn(level, schematic, liquidx.pos())) {
+                    && walledIn(level, schematic, liquidx.pos())
+                    && this.contained(liquidx.pos())) {
                     lava.add(liquidTarget(level, liquidx));
                 }
             }
@@ -2803,8 +2959,31 @@ public final class SchematicBuilderModule extends ClientModule {
         }
     }
 
+    private void resetTileState() {
+        this.armed = false;
+        this.verified = false;
+        this.latePhase = false;
+        this.retriedDeferred = false;
+        this.relaxTried = false;
+        this.leftoversAdopted = false;
+        this.deferred.clear();
+        this.tries.clear();
+        this.walkFails.clear();
+        this.clickFailed.clear();
+        this.storageFailed.clear();
+        this.scan = null;
+        this.rescanSoon();
+    }
+
     private void finishBuild(ClientLevel level, LocalPlayer player) {
         if (!this.flipLevers.get() || !this.flipLevers(level, player)) {
+            if (this.coord.active() && this.coord.tile() != null) {
+                this.feedback("coord-tile", "Tile " + this.coord.tile() + " is finished, asking the coordinator for the next one", 1);
+                this.coord.finishTile();
+                this.resetTileState();
+                return;
+            }
+
             if (!this.startSelling(player, true)) {
                 int held = (int)this.scan.missing.stream().filter(cell -> this.scan.waiting.contains(cell.pos().asLong())).count();
                 int left = this.scan.missing.size() - held;
@@ -2928,7 +3107,65 @@ public final class SchematicBuilderModule extends ClientModule {
     }
 
     private boolean dueNow(BuildScan.Liquid liquid) {
-        return liquid.kind() == CellFiller.Kind.WATERLOG || this.scan.layer == Integer.MAX_VALUE || liquid.pos().getY() < this.scan.layer;
+        return (liquid.kind() == CellFiller.Kind.WATERLOG || this.scan.layer == Integer.MAX_VALUE || liquid.pos().getY() < this.scan.layer)
+            && this.contained(liquid.pos());
+    }
+
+    private boolean contained(BlockPos origin) {
+        ClientLevel level = this.mc.level;
+        WorldSchematic schematic = this.schematics.getSchematicWorld();
+        if (level == null || schematic == null) {
+            return false;
+        }
+
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        Map<Long, Integer> spread = new HashMap<>();
+        queue.add(origin);
+        spread.put(origin.asLong(), 0);
+
+        while (!queue.isEmpty()) {
+            BlockPos cell = queue.poll();
+            int used = spread.get(cell.asLong());
+            BlockPos down = cell.below();
+            boolean falls = flowsInto(level, down);
+            if (falls && !this.reachFlow(level, schematic, queue, spread, down, 0)) {
+                return false;
+            }
+
+            if (!falls || cell.equals(origin)) {
+                for (Direction way : Plane.HORIZONTAL) {
+                    BlockPos next = cell.relative(way);
+                    if (used + 1 <= FLOW_REACH && flowsInto(level, next) && !this.reachFlow(level, schematic, queue, spread, next, used + 1)) {
+                        return false;
+                    }
+                }
+            }
+
+            if (spread.size() > FLOW_CELLS) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private boolean reachFlow(ClientLevel level, WorldSchematic schematic, ArrayDeque<BlockPos> queue, Map<Long, Integer> spread, BlockPos cell, int used) {
+        if (!level.hasChunkAt(cell) || schematic.getBlockState(cell).getFluidState().isEmpty()) {
+            return false;
+        }
+
+        Integer before = spread.get(cell.asLong());
+        if (before == null || before > used) {
+            spread.put(cell.asLong(), used);
+            queue.add(cell.immutable());
+        }
+
+        return true;
+    }
+
+    private static boolean flowsInto(ClientLevel level, BlockPos cell) {
+        BlockState state = level.getBlockState(cell);
+        return !state.blocksMotion() && !(state.getBlock() instanceof LiquidBlockContainer);
     }
 
     private boolean waterPending(BlockPos pos) {
@@ -2958,6 +3195,7 @@ public final class SchematicBuilderModule extends ClientModule {
                                     || level.getFluidState(pos.below()).isSource() && level.getFluidState(pos.below()).is(FluidTags.LAVA)
                             )
                             && walledIn(level, schematic, pos)
+                            && this.contained(pos)
                             && CellFiller.reachable(this.mc, pos, target.kind())) {
                             trace("capped lava " + pos.toShortString());
                             this.stopMoving();
@@ -3026,15 +3264,26 @@ public final class SchematicBuilderModule extends ClientModule {
         WorldSchematic schematic = this.schematics.getSchematicWorld();
         List<BuildScan.Liquid> targets = new ArrayList<>();
         int open = 0;
+        int spilling = 0;
 
         for (BuildScan.Liquid target : this.scan.liquids) {
             if (target.kind() == CellFiller.Kind.LAVA_SOURCE == lava && this.waterFails.getOrDefault(target.pos().asLong(), 0) < 2) {
                 if (lava && !walledIn(level, schematic, target.pos())) {
                     open++;
+                } else if (!this.contained(target.pos())) {
+                    spilling++;
                 } else {
                     targets.add(target);
                 }
             }
+        }
+
+        if (spilling > 0) {
+            this.feedback(
+                (lava ? "lava" : "water") + "-spill",
+                spilling + (lava ? " lava" : " water") + " cells would flow out or onto unfinished blocks; waiting until the blocks around them are placed",
+                400
+            );
         }
 
         if (open > 0) {
@@ -3258,7 +3507,415 @@ public final class SchematicBuilderModule extends ClientModule {
         }
     }
 
+    private boolean walkCloser(ClientLevel level, LocalPlayer player, int top) {
+        if (this.walking || this.planner != null || this.tick < this.noPlanUntil) {
+            return false;
+        }
+
+        BuildScan.Cell cell = this.nearestOpen(player, top);
+        if (cell == null) {
+            return false;
+        }
+
+        double distance = cell.pos().getCenter().distanceTo(player.getEyePosition());
+        if (distance <= CLOSE_ENOUGH || distance > WALK_CLOSER_RANGE || this.closeTries.merge(cell.pos().asLong(), 1, Integer::sum) > 2) {
+            return false;
+        }
+
+        this.feedback("walk-closer", "Walking closer to " + cell.pos().toShortString() + " to place it", 100);
+        List<StandPlanner.Target> go = new ArrayList<>();
+        go.add(new StandPlanner.Target(cell.pos(), cell.expected(), StandPlanner.Use.GO, CLOSE_ENOUGH));
+        this.startPlanner(level, player, go);
+        return true;
+    }
+
+    private boolean storageHousekeeping(ClientLevel level, LocalPlayer player) {
+        if (this.tick < this.nextTidyTick) {
+            return false;
+        }
+
+        if (this.storageOn() && this.coord.storageReady() && freeSlots(player) <= 2 && this.depositSurplus(player, false)) {
+            return true;
+        }
+
+        boolean crowded = freeSlots(player) <= 4;
+        boolean routine = this.tick >= this.nextRoutineTidy;
+        if (routine) {
+            this.nextRoutineTidy = this.tick + 600L;
+        }
+
+        if ((crowded || routine) && this.mc.screen == null && InventoryCompactor.worthIt(player.getInventory())) {
+            this.stopMoving();
+            this.compactor = new InventoryCompactor();
+            this.feedback("tidy", "Merging split stacks in the inventory", 600);
+            return true;
+        }
+
+        this.nextTidyTick = this.tick + 20L;
+        return false;
+    }
+
+    private Map<Integer, Item> storageSurplus(LocalPlayer player, boolean finished) {
+        WorldSchematic schematic = this.schematics.getSchematicWorld();
+        ClientLevel level = this.mc.level;
+        if (schematic == null || level == null) {
+            return Map.of();
+        }
+
+        Map<Item, Integer> still = finished ? Map.of() : BuildScan.remainingItems(level, schematic, this.coord.tileBoxes(this.schematics.activeBoxes()));
+        Inventory inventory = player.getInventory();
+        Map<Item, List<Integer>> where = new LinkedHashMap<>();
+        Map<Item, Integer> have = new HashMap<>();
+
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (!stack.isEmpty() && stack.getItem() instanceof BlockItem && !Scaffold.item(stack) && !stack.is(Items.CHEST)) {
+                where.computeIfAbsent(stack.getItem(), item -> new ArrayList<>()).add(i);
+                have.merge(stack.getItem(), stack.getCount(), Integer::sum);
+            }
+        }
+
+        Map<Integer, Item> out = new HashMap<>();
+        for (Entry<Item, List<Integer>> entry : where.entrySet()) {
+            int extra = have.get(entry.getKey()) - still.getOrDefault(entry.getKey(), 0);
+            List<Integer> slots = new ArrayList<>(entry.getValue());
+            slots.sort(Comparator.comparingInt(slot -> inventory.getItem(slot).getCount()));
+
+            for (int slot : slots) {
+                int size = inventory.getItem(slot).getCount();
+                if (size <= extra) {
+                    out.put(slot, entry.getKey());
+                    extra -= size;
+                }
+            }
+        }
+
+        return out;
+    }
+
+    private boolean storageOn() {
+        return this.coord.active() && this.sharedStorage.get();
+    }
+
+    private boolean setUpStorage(ClientLevel level, LocalPlayer player) {
+        if (!this.storageOn()) {
+            return false;
+        }
+
+        this.coord.refreshStorage(this.tick);
+        if (this.tick < this.storageRetryTick || this.coord.setup(this.tick) != TileCoordinator.Setup.GRANTED) {
+            return false;
+        }
+
+        if (this.storagePlan == null) {
+            List<BlockPos> existing = this.existingChests(level);
+            if (!existing.isEmpty()) {
+                for (BlockPos chest : existing) {
+                    this.coord.registerChest(chest);
+                }
+
+                this.coord.finishSetup();
+                this.feedback(
+                    "storage-ready",
+                    "Using " + existing.size() + " large chest" + (existing.size() == 1 ? "" : "s") + " next to the build as shared storage",
+                    1
+                );
+                return false;
+            }
+
+            this.storagePlan = this.planStorage(level, player);
+            if (this.storagePlan.isEmpty()) {
+                this.feedback(
+                    "storage-room",
+                    "No free spot next to the build for shared chests yet; place large chests next to it, or the builder retries in a minute",
+                    1200
+                );
+                this.storagePlan = null;
+                this.storageRetryTick = this.tick + 1200L;
+                this.coord.finishSetup();
+                return false;
+            }
+
+            this.feedback(
+                "storage-plan",
+                "Placing " + this.storagePlan.size() + " shared large chest" + (this.storagePlan.size() == 1 ? "" : "s") + " at "
+                    + this.storagePlan.get(0).toShortString(),
+                1
+            );
+        }
+
+        int halvesLeft = 0;
+        for (BlockPos first : this.storagePlan) {
+            BlockState state = level.getBlockState(first);
+            if (!(state.getBlock() instanceof ChestBlock)) {
+                halvesLeft += 2;
+            } else if (state.getValue(ChestBlock.TYPE) == ChestType.SINGLE) {
+                halvesLeft++;
+            }
+        }
+
+        for (BlockPos first : this.storagePlan) {
+            if (this.storageFailed.contains(first.asLong())) {
+                continue;
+            }
+
+            BlockState state = level.getBlockState(first);
+            boolean single = state.getBlock() instanceof ChestBlock && state.getValue(ChestBlock.TYPE) == ChestType.SINGLE;
+            if (!(state.getBlock() instanceof ChestBlock) || single) {
+                if (count(player, Items.CHEST) < 1) {
+                    return this.buyChests(player, halvesLeft);
+                }
+
+                if (this.walkFails.getOrDefault((single ? ChestPlacer.partnerSpot(first, state, level) : first).asLong(), 0) >= 3) {
+                    this.storageFailed.add(first.asLong());
+                    continue;
+                }
+
+                return single
+                    ? this.reachThen(level, player, first, first, () -> this.chestPlacer = ChestPlacer.partner(first, state, level))
+                    : this.reachThen(level, player, first.below(), first, () -> this.chestPlacer = ChestPlacer.ground(first));
+            }
+        }
+
+        int ready = 0;
+        for (BlockPos first : this.storagePlan) {
+            BlockState state = level.getBlockState(first);
+            if (state.getBlock() instanceof ChestBlock && state.getValue(ChestBlock.TYPE) != ChestType.SINGLE) {
+                this.coord.registerChest(first);
+                ready++;
+            }
+        }
+
+        this.storagePlan = null;
+        this.coord.finishSetup();
+        if (ready == 0) {
+            this.storageRetryTick = this.tick + 1200L;
+        }
+
+        this.feedback("storage-ready", ready + " shared large chest" + (ready == 1 ? " is" : "s are") + " ready for every instance", 1);
+        return false;
+    }
+
+    private int[] buildBounds() {
+        List<SchematicManager.ActiveBox> boxes = this.schematics.activeBoxes();
+        if (boxes.isEmpty()) {
+            return null;
+        }
+
+        int[] bounds = new int[]{Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
+        for (SchematicManager.ActiveBox box : boxes) {
+            bounds[0] = Math.min(bounds[0], box.minX());
+            bounds[1] = Math.min(bounds[1], box.minY());
+            bounds[2] = Math.min(bounds[2], box.minZ());
+            bounds[3] = Math.max(bounds[3], box.maxX());
+            bounds[4] = Math.max(bounds[4], box.maxY());
+            bounds[5] = Math.max(bounds[5], box.maxZ());
+        }
+
+        return bounds;
+    }
+
+    private List<BlockPos> existingChests(ClientLevel level) {
+        int[] b = this.buildBounds();
+        List<BlockPos> found = new ArrayList<>();
+        if (b == null) {
+            return found;
+        }
+
+        MutableBlockPos cursor = new MutableBlockPos();
+        int reach = STORAGE_SEARCH;
+        for (int x = b[0] - reach; x <= b[3] + reach && found.size() < this.maxSharedChests.getInt() * 2; x++) {
+            for (int z = b[2] - reach; z <= b[5] + reach; z++) {
+                for (int y = b[1] - 8; y <= b[4] + 4; y++) {
+                    cursor.set(x, y, z);
+                    if (!level.hasChunkAt(cursor)) {
+                        break;
+                    }
+
+                    BlockState state = level.getBlockState(cursor);
+                    if (state.getBlock() instanceof ChestBlock
+                        && state.getValue(ChestBlock.TYPE) == ChestType.LEFT
+                        && level.getBlockState(cursor.above()).canBeReplaced()) {
+                        found.add(cursor.immutable());
+                    }
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private boolean buyChests(LocalPlayer player, int halves) {
+        if (!this.buyFromAh.get()) {
+            this.feedback("storage-chests", "Need " + halves + " chests for the shared storage (Buy From AH is off); put them in the inventory", 1200);
+            this.storagePlan = null;
+            this.storageRetryTick = this.tick + 1200L;
+            this.coord.finishSetup();
+            return false;
+        }
+
+        return this.startPurchase(Items.CHEST, Math.max(1, halves - count(player, Items.CHEST)));
+    }
+
+    private List<BlockPos> planStorage(ClientLevel level, LocalPlayer player) {
+        WorldSchematic schematic = this.schematics.getSchematicWorld();
+        int[] b = this.buildBounds();
+        if (schematic == null || b == null) {
+            return List.of();
+        }
+
+        int stacks = 0;
+        for (Entry<Item, Integer> entry : BuildScan.remainingItems(level, schematic, this.schematics.activeBoxes()).entrySet()) {
+            int size = Math.max(1, new ItemStack(entry.getKey()).getMaxStackSize());
+            stacks += (entry.getValue() + size - 1) / size;
+        }
+
+        int wanted = Math.max(1, Math.min(this.maxSharedChests.getInt(), (int)Math.ceil(stacks / 54.0 / 4.0)));
+        int low = Math.min(b[1], player.blockPosition().getY()) - 8;
+        int high = Math.max(b[1], player.blockPosition().getY()) + 4;
+        List<BlockPos> spots = new ArrayList<>();
+        for (int ring = 1; ring <= STORAGE_SEARCH; ring++) {
+            for (int x = b[0] - ring; x <= b[3] + ring; x++) {
+                for (int z = b[2] - ring; z <= b[5] + ring; z++) {
+                    boolean onRing = x == b[0] - ring || x == b[3] + ring || z == b[2] - ring || z == b[5] + ring;
+                    if (onRing) {
+                        BlockPos spot = this.chestSpot(level, x, z, low, high);
+                        if (spot != null) {
+                            spots.add(spot);
+                        }
+                    }
+                }
+            }
+        }
+
+        Vec3 at = player.position();
+        spots.sort(Comparator.comparingDouble(spot -> spot.distToCenterSqr(at)));
+        List<BlockPos> chosen = new ArrayList<>();
+        for (BlockPos spot : spots) {
+            if (chosen.size() >= wanted) {
+                break;
+            }
+
+            if (chosen.stream().noneMatch(other -> Math.abs(other.getX() - spot.getX()) < 3 && Math.abs(other.getZ() - spot.getZ()) < 3)) {
+                chosen.add(spot);
+            }
+        }
+
+        return chosen;
+    }
+
+    private BlockPos chestSpot(ClientLevel level, int x, int z, int low, int high) {
+        for (int y = high; y >= low; y--) {
+            BlockPos first = new BlockPos(x, y, z);
+            if (!level.hasChunkAt(first)) {
+                return null;
+            }
+
+            if (this.chestCell(level, first)
+                && level.getBlockState(first.below()).isFaceSturdy(level, first.below(), Direction.UP)
+                && (this.chestCell(level, first.east()) || this.chestCell(level, first.west()))
+                && (this.chestCell(level, first.north()) || this.chestCell(level, first.south()))) {
+                return first;
+            }
+        }
+
+        return null;
+    }
+
+    private boolean chestCell(ClientLevel level, BlockPos cell) {
+        return level.getBlockState(cell).canBeReplaced() && level.getFluidState(cell).isEmpty() && level.getBlockState(cell.above()).canBeReplaced();
+    }
+
+    private boolean reachThen(ClientLevel level, LocalPlayer player, BlockPos click, BlockPos failKey, Runnable start) {
+        if (this.inReach(player, click)) {
+            this.stopMoving();
+            start.run();
+            return true;
+        }
+
+        if (this.walking) {
+            BlockPos stand = Walker.standFor(level, player, click, Blocks.AIR.defaultBlockState(), this::badStand);
+            if (stand != null && !stand.equals(player.blockPosition()) && this.walkFails.merge(failKey.asLong(), 1, Integer::sum) <= 3) {
+                this.walkTarget = null;
+                this.walkTo(player, stand);
+                return true;
+            }
+
+            this.storageFailed.add(failKey.asLong());
+            return false;
+        }
+
+        return this.planToClick(level, player, List.of(click), pos -> this.storageFailed.add(failKey.asLong()));
+    }
+
+    private boolean withdrawFromStorage(LocalPlayer player, Item item, int amount) {
+        ClientLevel level = this.mc.level;
+        BlockPos chest = level == null ? null : this.coord.chestWith(item, this.storageFailed::contains);
+        if (chest == null) {
+            return false;
+        }
+
+        this.feedback("storage-take-" + item, "Taking " + new ItemStack(item).getHoverName().getString() + " from the shared chests instead of buying", 200);
+        return this.reachThen(level, player, chest, chest, () -> this.storageJob = StorageJob.withdraw(chest, item, amount));
+    }
+
+    private boolean depositSurplus(LocalPlayer player, boolean finished) {
+        ClientLevel level = this.mc.level;
+        if (level == null || this.tick < this.nextSellTick) {
+            return false;
+        }
+
+        Map<Integer, Item> slots = this.storageSurplus(player, finished);
+        if (slots.isEmpty()) {
+            this.nextSellTick = this.tick + 200L;
+            return false;
+        }
+
+        BlockPos chest = this.coord.chestWithRoom(this.storageFailed::contains);
+        if (chest == null) {
+            boolean full = this.coord.chestWithRoom(key -> false) == null;
+            this.feedback(
+                "storage-full",
+                full ? "The shared chests are full, keeping the leftovers" : "Can't open the shared chests right now, trying again in a minute",
+                600
+            );
+            this.nextSellTick = this.tick + (full ? 600L : 1200L);
+            if (!full) {
+                this.storageFailed.clear();
+                this.storageFails.clear();
+            }
+
+            return false;
+        }
+
+        this.feedback("storage-put", "Putting " + slots.size() + " stacks of spare blocks into the shared chests", 200);
+        return this.reachThen(level, player, chest, chest, () -> this.storageJob = StorageJob.deposit(chest, new ArrayList<>(slots.keySet())));
+    }
+
+    private void finishStorageJob(StorageJob.Result result) {
+        BlockPos at = this.storageJob.pos();
+        if (result == StorageJob.Result.DONE) {
+            this.coord.reportStock(at, this.storageJob.free(), this.storageJob.contents());
+            this.storageFails.remove(at.asLong());
+            this.storageFailed.remove(at.asLong());
+        } else if (result == StorageJob.Result.GONE) {
+            this.coord.chestGone(at);
+        } else if (this.storageFails.merge(at.asLong(), 1, Integer::sum) >= 3) {
+            this.storageFailed.add(at.asLong());
+            this.feedback("storage-fail", "Could not use the shared chest at " + at.toShortString() + ", trying the others", 200);
+        }
+
+        this.storageJob.close(this.mc);
+        this.storageJob = null;
+        this.nextSellTick = this.tick + 40L;
+        this.rescanSoon();
+    }
+
     private boolean startSelling(LocalPlayer player, boolean finished) {
+        if (this.storageOn() && this.coord.storageReady()) {
+            return this.depositSurplus(player, finished);
+        }
+
         if (this.sellLeftovers.get() && this.sell == null && this.tick >= this.nextSellTick) {
             Map<Item, Integer> still = Map.of();
             if (!finished) {

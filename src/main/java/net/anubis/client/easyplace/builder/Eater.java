@@ -9,6 +9,8 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 
 @Environment(EnvType.CLIENT)
 final class Eater {
@@ -16,6 +18,7 @@ final class Eater {
     private static final int EAT_TICKS = 70;
     private final Predicate<ItemStack> food;
     private int ticks;
+    private boolean lookedAway;
     private int startFood = -1;
 
     Eater() {
@@ -65,8 +68,17 @@ final class Eater {
             } else if (!Hands.hold(mc, player, this.food)) {
                 return Eater.Result.RUNNING;
             } else {
-                Aim.turn(mc, player.getYRot(), -75.0F, 22.0F);
-                mc.options.keyUse.setDown(player.getXRot() < -60.0F);
+                boolean facingUsable = mc.hitResult instanceof BlockHitResult hit
+                    && hit.getType() == HitResult.Type.BLOCK
+                    && Aim.clickable(mc, hit.getBlockPos());
+                if (facingUsable || this.lookedAway) {
+                    this.lookedAway = true;
+                    Aim.turn(mc, player.getYRot(), -75.0F, 22.0F);
+                    mc.options.keyUse.setDown(player.getXRot() < -60.0F);
+                } else {
+                    mc.options.keyUse.setDown(true);
+                }
+
                 return Eater.Result.RUNNING;
             }
         } else {

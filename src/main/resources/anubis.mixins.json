@@ -36,6 +36,7 @@
     "MixinAtmosphereRainFog",
     "MixinAtmosphereSkyRenderer",
     "MixinAutoCityMinecraft",
+    "MixinSmoothViewLocalPlayer",
     "MixinBlock",
     "MixinBlockEntityRenderDispatcher",
     "MixinBlockOverlayLevelRenderer",

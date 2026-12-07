@@ -14,7 +14,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult.Type;
 
 @Environment(EnvType.CLIENT)
-final class Breaker {
+public final class Breaker {
     private static final int TIME_LIMIT = 100;
     private static final int LEAN_TICKS = 40;
     private static final float TURN = 22.0F;
@@ -36,6 +36,12 @@ final class Breaker {
     private int phase;
     private int ticks;
     private int react = -1;
+    private static volatile long minedAtNanos;
+    private static final long MINING_GRACE_NANOS = 150_000_000L;
+
+    public static boolean mining() {
+        return System.nanoTime() - minedAtNanos < MINING_GRACE_NANOS;
+    }
 
     Breaker(BlockPos pos, boolean mayLean) {
         this(pos, mayLean, null);
@@ -133,9 +139,11 @@ final class Breaker {
 
                     mc.gameMode.startDestroyBlock(this.pos, this.face);
                     player.swing(InteractionHand.MAIN_HAND);
+                    minedAtNanos = System.nanoTime();
                     this.phase = 2;
                     break;
                 default:
+                    minedAtNanos = System.nanoTime();
                     if (this.side != null && this.varied && HAND.nextFloat() < 0.3F) {
                         this.wobble(mc, player);
                     }
@@ -186,6 +194,7 @@ final class Breaker {
     }
 
     private Breaker.Result finish(Minecraft mc, Breaker.Result result) {
+        minedAtNanos = 0L;
         if (this.leaning) {
             mc.options.keyUp.setDown(false);
             mc.options.keyShift.setDown(false);

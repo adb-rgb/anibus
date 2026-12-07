@@ -6,3 +6,4 @@ pluginManagement {
 }
 
 rootProject.name = "anubis-client"
+include "coordinator"
