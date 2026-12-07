@@ -163,6 +163,7 @@ public final class SchematicBuilderModule extends ClientModule {
     private ChestPlacer chestPlacer;
     private List<BlockPos> storagePlan;
     private final Set<Long> storageFailed = new HashSet<>();
+    private final Map<Long, Integer> storageFails = new HashMap<>();
     private long storageRetryTick;
     private static final int STORAGE_SEARCH = 10;
     private static final double CLOSE_ENOUGH = 2.5;
@@ -502,6 +503,7 @@ public final class SchematicBuilderModule extends ClientModule {
         this.storagePlan = null;
         this.storageFailed.clear();
         this.storageRetryTick = 0L;
+        this.storageFails.clear();
         this.closeTries.clear();
         this.compactor = null;
         this.nextTidyTick = 0L;
@@ -869,7 +871,7 @@ public final class SchematicBuilderModule extends ClientModule {
                 if (!this.watchStall(player)) {
                     if (this.mc.screen instanceof AbstractSignEditScreen) {
                         this.mc.screen.onClose();
-                    } else if (this.mc.screen instanceof AbstractContainerScreen && this.purchase == null && this.sell == null && this.user == null) {
+                    } else if (this.mc.screen instanceof AbstractContainerScreen && this.purchase == null && this.sell == null && this.user == null && this.storageJob == null && this.compactor == null) {
                         if (tracing()) {
                             trace(
                                 "menu "
@@ -3797,8 +3799,18 @@ public final class SchematicBuilderModule extends ClientModule {
 
         BlockPos chest = this.coord.chestWithRoom(this.storageFailed::contains);
         if (chest == null) {
-            this.feedback("storage-full", "The shared chests are full, keeping the leftovers", 600);
-            this.nextSellTick = this.tick + 600L;
+            boolean full = this.coord.chestWithRoom(key -> false) == null;
+            this.feedback(
+                "storage-full",
+                full ? "The shared chests are full, keeping the leftovers" : "Can't open the shared chests right now, trying again in a minute",
+                600
+            );
+            this.nextSellTick = this.tick + (full ? 600L : 1200L);
+            if (!full) {
+                this.storageFailed.clear();
+                this.storageFails.clear();
+            }
+
             return false;
         }
 
@@ -3810,10 +3822,13 @@ public final class SchematicBuilderModule extends ClientModule {
         BlockPos at = this.storageJob.pos();
         if (result == StorageJob.Result.DONE) {
             this.coord.reportStock(at, this.storageJob.free(), this.storageJob.contents());
+            this.storageFails.remove(at.asLong());
+            this.storageFailed.remove(at.asLong());
         } else if (result == StorageJob.Result.GONE) {
             this.coord.chestGone(at);
-        } else {
+        } else if (this.storageFails.merge(at.asLong(), 1, Integer::sum) >= 3) {
             this.storageFailed.add(at.asLong());
+            this.feedback("storage-fail", "Could not use the shared chest at " + at.toShortString() + ", trying the others", 200);
         }
 
         this.storageJob.close(this.mc);
