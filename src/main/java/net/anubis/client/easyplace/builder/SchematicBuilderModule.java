@@ -64,6 +64,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.LiquidBlockContainer;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.LiquidBlock;
@@ -166,6 +167,8 @@ public final class SchematicBuilderModule extends ClientModule {
     private final Map<Long, Integer> storageFails = new HashMap<>();
     private long storageRetryTick;
     private static final int STORAGE_SEARCH = 10;
+    private static final int FLOW_REACH = 7;
+    private static final int FLOW_CELLS = 400;
     private static final double CLOSE_ENOUGH = 2.5;
     private static final double WALK_CLOSER_RANGE = 32.0;
     private final Map<Long, Integer> closeTries = new HashMap<>();
@@ -2336,7 +2339,8 @@ public final class SchematicBuilderModule extends ClientModule {
                     && (this.scan.layer == Integer.MAX_VALUE || liquidx.pos().getY() < this.scan.layer)
                     && this.liquidPending(liquidx.pos())
                     && schematic != null
-                    && walledIn(level, schematic, liquidx.pos())) {
+                    && walledIn(level, schematic, liquidx.pos())
+                    && this.contained(liquidx.pos())) {
                     lava.add(liquidTarget(level, liquidx));
                 }
             }
@@ -3103,7 +3107,65 @@ public final class SchematicBuilderModule extends ClientModule {
     }
 
     private boolean dueNow(BuildScan.Liquid liquid) {
-        return liquid.kind() == CellFiller.Kind.WATERLOG || this.scan.layer == Integer.MAX_VALUE || liquid.pos().getY() < this.scan.layer;
+        return (liquid.kind() == CellFiller.Kind.WATERLOG || this.scan.layer == Integer.MAX_VALUE || liquid.pos().getY() < this.scan.layer)
+            && this.contained(liquid.pos());
+    }
+
+    private boolean contained(BlockPos origin) {
+        ClientLevel level = this.mc.level;
+        WorldSchematic schematic = this.schematics.getSchematicWorld();
+        if (level == null || schematic == null) {
+            return false;
+        }
+
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        Map<Long, Integer> spread = new HashMap<>();
+        queue.add(origin);
+        spread.put(origin.asLong(), 0);
+
+        while (!queue.isEmpty()) {
+            BlockPos cell = queue.poll();
+            int used = spread.get(cell.asLong());
+            BlockPos down = cell.below();
+            boolean falls = flowsInto(level, down);
+            if (falls && !this.reachFlow(level, schematic, queue, spread, down, 0)) {
+                return false;
+            }
+
+            if (!falls || cell.equals(origin)) {
+                for (Direction way : Plane.HORIZONTAL) {
+                    BlockPos next = cell.relative(way);
+                    if (used + 1 <= FLOW_REACH && flowsInto(level, next) && !this.reachFlow(level, schematic, queue, spread, next, used + 1)) {
+                        return false;
+                    }
+                }
+            }
+
+            if (spread.size() > FLOW_CELLS) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private boolean reachFlow(ClientLevel level, WorldSchematic schematic, ArrayDeque<BlockPos> queue, Map<Long, Integer> spread, BlockPos cell, int used) {
+        if (!level.hasChunkAt(cell) || schematic.getBlockState(cell).getFluidState().isEmpty()) {
+            return false;
+        }
+
+        Integer before = spread.get(cell.asLong());
+        if (before == null || before > used) {
+            spread.put(cell.asLong(), used);
+            queue.add(cell.immutable());
+        }
+
+        return true;
+    }
+
+    private static boolean flowsInto(ClientLevel level, BlockPos cell) {
+        BlockState state = level.getBlockState(cell);
+        return !state.blocksMotion() && !(state.getBlock() instanceof LiquidBlockContainer);
     }
 
     private boolean waterPending(BlockPos pos) {
@@ -3133,6 +3195,7 @@ public final class SchematicBuilderModule extends ClientModule {
                                     || level.getFluidState(pos.below()).isSource() && level.getFluidState(pos.below()).is(FluidTags.LAVA)
                             )
                             && walledIn(level, schematic, pos)
+                            && this.contained(pos)
                             && CellFiller.reachable(this.mc, pos, target.kind())) {
                             trace("capped lava " + pos.toShortString());
                             this.stopMoving();
@@ -3201,15 +3264,26 @@ public final class SchematicBuilderModule extends ClientModule {
         WorldSchematic schematic = this.schematics.getSchematicWorld();
         List<BuildScan.Liquid> targets = new ArrayList<>();
         int open = 0;
+        int spilling = 0;
 
         for (BuildScan.Liquid target : this.scan.liquids) {
             if (target.kind() == CellFiller.Kind.LAVA_SOURCE == lava && this.waterFails.getOrDefault(target.pos().asLong(), 0) < 2) {
                 if (lava && !walledIn(level, schematic, target.pos())) {
                     open++;
+                } else if (!this.contained(target.pos())) {
+                    spilling++;
                 } else {
                     targets.add(target);
                 }
             }
+        }
+
+        if (spilling > 0) {
+            this.feedback(
+                (lava ? "lava" : "water") + "-spill",
+                spilling + (lava ? " lava" : " water") + " cells would flow out or onto unfinished blocks; waiting until the blocks around them are placed",
+                400
+            );
         }
 
         if (open > 0) {
