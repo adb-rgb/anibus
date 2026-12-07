@@ -7,12 +7,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.LongPredicate;
 import net.anubis.client.easyplace.schematic.SchematicManager;
 import net.anubis.client.easyplace.schematic.TargetStatus;
 import net.anubis.client.easyplace.util.BlockStateUtil;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.BlockPos.MutableBlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.item.Item;
@@ -79,6 +81,14 @@ public final class TileCoordinator {
         this.lockWanted = null;
         this.lockReply = null;
         this.knownEpoch = 0;
+        this.chests.clear();
+        this.storageReady = false;
+        this.storageReply = null;
+        this.nextStorageTick = 0L;
+        this.setupReply = null;
+        this.nextSetupTick = 0L;
+        this.setupGranted = false;
+        this.setupOwner = null;
         this.status = "";
     }
 
@@ -215,6 +225,211 @@ public final class TileCoordinator {
 
     public String lockOwner() {
         return this.lockOwner;
+    }
+
+    public enum Setup {
+        GRANTED,
+        PENDING,
+        BUSY,
+        DONE
+    }
+
+    public record SharedChest(BlockPos pos, int free, Map<String, Integer> stock) {
+    }
+
+    private static final long STORAGE_REFRESH_TICKS = 100L;
+    private final List<SharedChest> chests = new ArrayList<>();
+    private boolean storageReady;
+    private CompletableFuture<String> storageReply;
+    private long nextStorageTick;
+    private CompletableFuture<String> setupReply;
+    private long nextSetupTick;
+    private boolean setupGranted;
+    private String setupOwner;
+
+    public void refreshStorage(long tick) {
+        if (this.client == null) {
+            return;
+        }
+
+        if (this.storageReply != null && this.storageReply.isDone()) {
+            this.readStorage(this.storageReply.join());
+            this.storageReply = null;
+        }
+
+        if (this.storageReply == null && tick >= this.nextStorageTick) {
+            this.nextStorageTick = tick + STORAGE_REFRESH_TICKS;
+            this.storageReply = this.client.send("STORAGE");
+        }
+    }
+
+    public void refreshStorageSoon() {
+        this.nextStorageTick = 0L;
+    }
+
+    private void readStorage(String reply) {
+        if (!reply.startsWith("STORAGE ")) {
+            return;
+        }
+
+        String[] parts = reply.substring(8).trim().split(" ");
+        this.storageReady = parts[0].equals("ready");
+        this.chests.clear();
+
+        for (int i = 1; i < parts.length; i++) {
+            String[] fields = parts[i].split("\\|", -1);
+            String[] xyz = fields[0].split(",");
+            Map<String, Integer> stock = new HashMap<>();
+            if (fields.length > 2 && !fields[2].isEmpty()) {
+                for (String entry : fields[2].split(",")) {
+                    int eq = entry.lastIndexOf('=');
+                    if (eq > 0) {
+                        stock.put(entry.substring(0, eq), Integer.parseInt(entry.substring(eq + 1)));
+                    }
+                }
+            }
+
+            this.chests.add(
+                new SharedChest(
+                    new BlockPos(Integer.parseInt(xyz[0]), Integer.parseInt(xyz[1]), Integer.parseInt(xyz[2])),
+                    fields.length > 1 && !fields[1].isEmpty() ? Integer.parseInt(fields[1]) : 0,
+                    stock
+                )
+            );
+        }
+    }
+
+    public boolean storageReady() {
+        return this.storageReady && !this.chests.isEmpty();
+    }
+
+    public List<SharedChest> chests() {
+        return this.chests;
+    }
+
+    public Setup setup(long tick) {
+        if (this.client == null) {
+            return Setup.BUSY;
+        }
+
+        if (this.storageReady) {
+            return Setup.DONE;
+        }
+
+        if (this.setupGranted) {
+            return Setup.GRANTED;
+        }
+
+        if (this.setupReply != null) {
+            if (!this.setupReply.isDone()) {
+                return Setup.PENDING;
+            }
+
+            String reply = this.setupReply.join();
+            this.setupReply = null;
+            this.nextSetupTick = tick + LOCK_RETRY_TICKS * 5L;
+            if (reply.equals("GRANT")) {
+                this.setupGranted = true;
+                return Setup.GRANTED;
+            }
+
+            if (reply.equals("DONE")) {
+                this.refreshStorageSoon();
+                return Setup.DONE;
+            }
+
+            this.setupOwner = reply.startsWith("BUSY ") ? reply.substring(5).trim() : null;
+            return Setup.BUSY;
+        }
+
+        if (tick >= this.nextSetupTick) {
+            this.setupReply = this.client.send("SETUP");
+            return Setup.PENDING;
+        }
+
+        return Setup.BUSY;
+    }
+
+    public String setupOwner() {
+        return this.setupOwner;
+    }
+
+    public void registerChest(BlockPos pos) {
+        if (this.client != null) {
+            this.client.send("CHEST " + key(pos));
+        }
+    }
+
+    public void finishSetup() {
+        if (this.client != null) {
+            this.client.send("SETUP_DONE");
+            this.setupGranted = false;
+            this.refreshStorageSoon();
+        }
+    }
+
+    public void chestGone(BlockPos pos) {
+        if (this.client != null) {
+            this.client.send("UNCHEST " + key(pos));
+            this.chests.removeIf(chest -> chest.pos().equals(pos));
+        }
+    }
+
+    public void reportStock(BlockPos pos, int free, Map<Item, Integer> contents) {
+        if (this.client == null) {
+            return;
+        }
+
+        Map<String, Integer> stock = new HashMap<>();
+        contents.forEach((item, count) -> stock.put(BuiltInRegistries.ITEM.getKey(item).toString(), count));
+        List<String> entries = new ArrayList<>();
+        stock.forEach((item, count) -> entries.add(item + "=" + count));
+        this.client.send("STOCK " + key(pos) + " " + free + (entries.isEmpty() ? "" : " " + String.join(",", entries)));
+
+        for (int i = 0; i < this.chests.size(); i++) {
+            if (this.chests.get(i).pos().equals(pos)) {
+                this.chests.set(i, new SharedChest(pos, free, stock));
+            }
+        }
+    }
+
+    public BlockPos chestWith(Item item, LongPredicate skip) {
+        String key = BuiltInRegistries.ITEM.getKey(item).toString();
+        for (SharedChest chest : this.chests) {
+            if (chest.stock().getOrDefault(key, 0) > 0 && !skip.test(chest.pos().asLong())) {
+                return chest.pos();
+            }
+        }
+
+        return null;
+    }
+
+    public int stockOf(Item item) {
+        String key = BuiltInRegistries.ITEM.getKey(item).toString();
+        int total = 0;
+        for (SharedChest chest : this.chests) {
+            total += chest.stock().getOrDefault(key, 0);
+        }
+
+        return total;
+    }
+
+    public BlockPos chestWithRoom(LongPredicate skip) {
+        for (SharedChest chest : this.chests) {
+            if (chest.free() > 0 && !skip.test(chest.pos().asLong())) {
+                return chest.pos();
+            }
+        }
+
+        return null;
+    }
+
+    public List<SchematicManager.ActiveBox> tileBoxes(List<SchematicManager.ActiveBox> boxes) {
+        return this.tile != null ? this.clip(boxes, this.tile) : boxes;
+    }
+
+    private static String key(BlockPos pos) {
+        return pos.getX() + "," + pos.getY() + "," + pos.getZ();
     }
 
     public void reportBought(Item item, int count) {

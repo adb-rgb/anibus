@@ -15,6 +15,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -114,6 +115,9 @@ public final class CoordinatorServer {
         private final Set<String> done = new HashSet<>();
         private final Map<String, String> itemLocks = new HashMap<>();
         private final Map<String, Map<String, Integer>> bought = new HashMap<>();
+        private final Map<String, String> chests = new LinkedHashMap<>();
+        private String setupOwner;
+        private boolean setupDone;
 
         Session(String name) {
             this.name = name;
@@ -136,6 +140,10 @@ public final class CoordinatorServer {
             if (left == null) {
                 this.claims.values().removeIf(player::equals);
                 this.itemLocks.values().removeIf(player::equals);
+                if (player.equals(this.setupOwner)) {
+                    this.setupOwner = null;
+                }
+
                 log(this.name + ": " + player + " left, claims released (" + this.connections.size() + " online)");
             }
         }
@@ -149,6 +157,12 @@ public final class CoordinatorServer {
                 case "UNLOCK" -> this.unlock(player, args);
                 case "BOUGHT" -> this.bought(player, args);
                 case "STATUS" -> this.status();
+                case "SETUP" -> this.setup(player);
+                case "SETUP_DONE" -> this.setupDone(player);
+                case "CHEST" -> this.chest(player, args);
+                case "UNCHEST" -> this.unchest(player, args);
+                case "STOCK" -> this.stock(args);
+                case "STORAGE" -> this.storage();
                 default -> "ERR unknown command " + command;
             };
         }
@@ -223,8 +237,69 @@ public final class CoordinatorServer {
             return "OK";
         }
 
+        private String setup(String player) {
+            if (this.setupDone) {
+                return "DONE";
+            }
+
+            if (this.setupOwner == null || this.setupOwner.equals(player)) {
+                this.setupOwner = player;
+                log(this.name + ": " + player + " is setting up the shared storage");
+                return "GRANT";
+            }
+
+            return "BUSY " + this.setupOwner;
+        }
+
+        private String setupDone(String player) {
+            if (player.equals(this.setupOwner)) {
+                this.setupOwner = null;
+                this.setupDone = true;
+                log(this.name + ": shared storage ready, " + this.chests.size() + " large chests");
+            }
+
+            return "OK";
+        }
+
+        private String chest(String player, String[] args) {
+            if (args.length < 1) {
+                return "ERR usage: CHEST <x,y,z>";
+            }
+
+            this.chests.putIfAbsent(args[0], "54|");
+            log(this.name + ": " + player + " registered shared chest " + args[0]);
+            return "OK";
+        }
+
+        private String unchest(String player, String[] args) {
+            if (args.length >= 1 && this.chests.remove(args[0]) != null) {
+                log(this.name + ": " + player + " reported shared chest " + args[0] + " is gone");
+            }
+
+            return "OK";
+        }
+
+        private String stock(String[] args) {
+            if (args.length < 2 || !this.chests.containsKey(args[0])) {
+                return "ERR usage: STOCK <x,y,z> <freeSlots> [item=count,...]";
+            }
+
+            this.chests.put(args[0], args[1] + "|" + (args.length > 2 ? args[2] : ""));
+            return "OK";
+        }
+
+        private String storage() {
+            StringBuilder out = new StringBuilder("STORAGE ").append(this.setupDone ? "ready" : "none");
+            for (Map.Entry<String, String> chest : this.chests.entrySet()) {
+                out.append(' ').append(chest.getKey()).append('|').append(chest.getValue());
+            }
+
+            return out.toString();
+        }
+
         private String status() {
-            return "STATUS online=" + this.connections.keySet() + " claims=" + this.claims + " done=" + this.done.size() + " locks=" + this.itemLocks;
+            return "STATUS online=" + this.connections.keySet() + " claims=" + this.claims + " done=" + this.done.size() + " locks=" + this.itemLocks
+                + " chests=" + this.chests;
         }
     }
 }

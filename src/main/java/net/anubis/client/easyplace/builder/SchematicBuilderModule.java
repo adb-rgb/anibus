@@ -62,6 +62,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.ObserverBlock;
@@ -152,6 +153,14 @@ public final class SchematicBuilderModule extends ClientModule {
         "coord-session", new StringSetting("Coordinator Session", "build").hint("same name on every instance of this build")
     );
     private final NumberSetting coordTileSize = this.addSetting("coord-tile", new NumberSetting("Tile Size", 8.0F, 4.0F, 32.0F).step(1.0F));
+    private final BooleanSetting sharedStorage = this.addSetting("shared-storage", new BooleanSetting("Shared Chest Storage", true));
+    private final NumberSetting maxSharedChests = this.addSetting(
+        "shared-chests", new NumberSetting("Max Shared Large Chests", 4.0F, 1.0F, 12.0F).step(1.0F)
+    );
+    private StorageJob storageJob;
+    private ChestPlacer chestPlacer;
+    private List<BlockPos> storagePlan;
+    private final Set<Long> storageFailed = new HashSet<>();
     private final TileCoordinator coord = new TileCoordinator();
     private final Minecraft mc = Minecraft.getInstance();
     private final PlacementManager placement = new PlacementManager(this.mc, (key, message, interval) -> {
@@ -394,6 +403,16 @@ public final class SchematicBuilderModule extends ClientModule {
     @Override
     protected void onDisable() {
         this.coord.stop();
+        if (this.storageJob != null) {
+            this.storageJob.close(this.mc);
+            this.storageJob = null;
+        }
+
+        if (this.chestPlacer != null) {
+            this.chestPlacer.release(this.mc);
+            this.chestPlacer = null;
+        }
+
         if (this.purchase != null) {
             this.purchase.cancel();
         }
@@ -461,6 +480,10 @@ public final class SchematicBuilderModule extends ClientModule {
         this.placing = false;
         this.purchase = null;
         this.purchaseItem = null;
+        this.storageJob = null;
+        this.chestPlacer = null;
+        this.storagePlan = null;
+        this.storageFailed.clear();
         this.sell = null;
         this.nextSellTick = 0L;
         this.climber = null;
@@ -891,6 +914,24 @@ public final class SchematicBuilderModule extends ClientModule {
                         if (!this.sell.tick()) {
                             this.sell = null;
                             this.nextSellTick = this.tick + 200L;
+                            this.rescanSoon();
+                        }
+                    } else if (this.storageJob != null) {
+                        this.placing = false;
+                        StorageJob.Result result = this.storageJob.tick(this.mc);
+                        if (result != StorageJob.Result.RUNNING) {
+                            this.finishStorageJob(result);
+                        }
+                    } else if (this.chestPlacer != null) {
+                        this.placing = false;
+                        ChestPlacer.Result result = this.chestPlacer.tick(this.mc);
+                        if (result != ChestPlacer.Result.RUNNING) {
+                            this.chestPlacer.release(this.mc);
+                            if (result == ChestPlacer.Result.FAILED) {
+                                this.walkFails.merge(this.chestPlacer.target().asLong(), 1, Integer::sum);
+                            }
+
+                            this.chestPlacer = null;
                             this.rescanSoon();
                         }
                     } else if (this.user != null) {
@@ -1335,6 +1376,13 @@ public final class SchematicBuilderModule extends ClientModule {
         if (this.coord.active() && schematic != null && !boxes.isEmpty()) {
             boxes = this.coord.restrict(level, schematic, boxes, player.position(), this.tick);
             if (this.coord.allDone()) {
+                if (this.storageOn() && this.coord.storageReady() && !this.surplusSlots(player, true).isEmpty()) {
+                    this.scan = BuildScan.run(
+                        level, schematic, List.of(), pos -> false, pos -> false, this::liquidPending, this.latePhase, this.scaffold, this.craftersDone, false, false, false
+                    );
+                    return;
+                }
+
                 ModuleChat.Body body = ModuleChat.body().good("Shared build finished").text(", every tile is done.");
                 if (this.spent > 0L) {
                     body.text(" Spent $").value(AhPurchase.money(this.spent)).text(".");
@@ -1447,6 +1495,8 @@ public final class SchematicBuilderModule extends ClientModule {
     private void decide(ClientLevel level, LocalPlayer player) {
         if (this.armed) {
             this.endOfBuild(level, player);
+        } else if (this.setUpStorage(level, player)) {
+            return;
         } else {
             int layer = this.scan.layer;
             WorldSchematic shown = this.schematics.getSchematicWorld();
@@ -1993,6 +2043,10 @@ public final class SchematicBuilderModule extends ClientModule {
                     }
 
                     if (room > 0) {
+                        if (this.storageOn() && this.withdrawFromStorage(player, item, Math.min(missing, room))) {
+                            return true;
+                        }
+
                         return this.startPurchase(item, Math.min(buyAmount(item, missing), room));
                     }
 
@@ -2879,6 +2933,7 @@ public final class SchematicBuilderModule extends ClientModule {
         this.tries.clear();
         this.walkFails.clear();
         this.clickFailed.clear();
+        this.storageFailed.clear();
         this.scan = null;
         this.rescanSoon();
     }
@@ -3345,7 +3400,263 @@ public final class SchematicBuilderModule extends ClientModule {
         }
     }
 
+    private boolean storageOn() {
+        return this.coord.active() && this.sharedStorage.get();
+    }
+
+    private boolean setUpStorage(ClientLevel level, LocalPlayer player) {
+        if (!this.storageOn()) {
+            return false;
+        }
+
+        this.coord.refreshStorage(this.tick);
+        if (this.coord.setup(this.tick) != TileCoordinator.Setup.GRANTED) {
+            return false;
+        }
+
+        if (this.storagePlan == null) {
+            this.storagePlan = this.planStorage(level, player);
+            if (this.storagePlan.isEmpty()) {
+                this.say(ModuleChat.body().warn("No free flat spot next to the build for shared chests").text(", building without shared storage."));
+                this.coord.finishSetup();
+                return false;
+            }
+
+            this.feedback(
+                "storage-plan",
+                "Placing " + this.storagePlan.size() + " shared large chest" + (this.storagePlan.size() == 1 ? "" : "s") + " at "
+                    + this.storagePlan.get(0).toShortString(),
+                1
+            );
+        }
+
+        int halvesLeft = 0;
+        for (BlockPos first : this.storagePlan) {
+            BlockState state = level.getBlockState(first);
+            if (!(state.getBlock() instanceof ChestBlock)) {
+                halvesLeft += 2;
+            } else if (state.getValue(ChestBlock.TYPE) == ChestType.SINGLE) {
+                halvesLeft++;
+            }
+        }
+
+        for (BlockPos first : this.storagePlan) {
+            if (this.storageFailed.contains(first.asLong())) {
+                continue;
+            }
+
+            BlockState state = level.getBlockState(first);
+            boolean single = state.getBlock() instanceof ChestBlock && state.getValue(ChestBlock.TYPE) == ChestType.SINGLE;
+            if (!(state.getBlock() instanceof ChestBlock) || single) {
+                if (count(player, Items.CHEST) < 1) {
+                    return this.buyChests(player, halvesLeft);
+                }
+
+                if (this.walkFails.getOrDefault((single ? ChestPlacer.partnerSpot(first, state) : first).asLong(), 0) >= 3) {
+                    this.storageFailed.add(first.asLong());
+                    continue;
+                }
+
+                return single
+                    ? this.reachThen(level, player, first, first, () -> this.chestPlacer = ChestPlacer.partner(first, state))
+                    : this.reachThen(level, player, first.below(), first, () -> this.chestPlacer = ChestPlacer.ground(first));
+            }
+        }
+
+        int ready = 0;
+        for (BlockPos first : this.storagePlan) {
+            BlockState state = level.getBlockState(first);
+            if (state.getBlock() instanceof ChestBlock && state.getValue(ChestBlock.TYPE) != ChestType.SINGLE) {
+                this.coord.registerChest(first);
+                ready++;
+            }
+        }
+
+        this.coord.finishSetup();
+        this.feedback("storage-ready", ready + " shared large chest" + (ready == 1 ? " is" : "s are") + " ready for every instance", 1);
+        return false;
+    }
+
+    private boolean buyChests(LocalPlayer player, int halves) {
+        if (!this.buyFromAh.get()) {
+            this.say(ModuleChat.body().warn("Need " + halves + " chests for the shared storage").text(" (Buy From AH is off), building without it."));
+            this.coord.finishSetup();
+            this.storagePlan = List.of();
+            return false;
+        }
+
+        return this.startPurchase(Items.CHEST, Math.max(1, halves - count(player, Items.CHEST)));
+    }
+
+    private List<BlockPos> planStorage(ClientLevel level, LocalPlayer player) {
+        WorldSchematic schematic = this.schematics.getSchematicWorld();
+        List<SchematicManager.ActiveBox> boxes = this.schematics.activeBoxes();
+        if (schematic == null || boxes.isEmpty()) {
+            return List.of();
+        }
+
+        int stacks = 0;
+        for (Entry<Item, Integer> entry : BuildScan.remainingItems(level, schematic, boxes).entrySet()) {
+            int size = Math.max(1, new ItemStack(entry.getKey()).getMaxStackSize());
+            stacks += (entry.getValue() + size - 1) / size;
+        }
+
+        int wanted = Math.max(1, Math.min(this.maxSharedChests.getInt(), (int)Math.ceil(stacks / 54.0 / 4.0)));
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxZ = Integer.MIN_VALUE;
+        for (SchematicManager.ActiveBox box : boxes) {
+            minX = Math.min(minX, box.minX());
+            minY = Math.min(minY, box.minY());
+            minZ = Math.min(minZ, box.minZ());
+            maxX = Math.max(maxX, box.maxX());
+            maxZ = Math.max(maxZ, box.maxZ());
+        }
+
+        List<BlockPos> spots = new ArrayList<>();
+        for (int x = minX; x <= maxX; x += 3) {
+            this.addChestSpot(level, spots, x, maxZ + 2, minY);
+            this.addChestSpot(level, spots, x, minZ - 3, minY);
+        }
+
+        for (int z = minZ; z <= maxZ; z += 3) {
+            this.addChestSpot(level, spots, maxX + 2, z, minY);
+            this.addChestSpot(level, spots, minX - 3, z, minY);
+        }
+
+        Vec3 at = player.position();
+        spots.sort(Comparator.comparingDouble(spot -> spot.distToCenterSqr(at)));
+        List<BlockPos> chosen = new ArrayList<>();
+        for (BlockPos spot : spots) {
+            if (chosen.size() >= wanted) {
+                break;
+            }
+
+            if (chosen.stream().noneMatch(other -> Math.abs(other.getX() - spot.getX()) < 3 && Math.abs(other.getZ() - spot.getZ()) < 3)) {
+                chosen.add(spot);
+            }
+        }
+
+        return chosen;
+    }
+
+    private void addChestSpot(ClientLevel level, List<BlockPos> spots, int x, int z, int baseY) {
+        for (int y = baseY + 2; y >= baseY - 6; y--) {
+            BlockPos first = new BlockPos(x, y, z);
+            if (!level.hasChunkAt(first) || !level.getBlockState(first.below()).isFaceSturdy(level, first.below(), Direction.UP)) {
+                continue;
+            }
+
+            boolean free = true;
+            for (BlockPos cell : List.of(first, first.east(), first.south(), first.east().south())) {
+                if (!level.getBlockState(cell).canBeReplaced()
+                    || !level.getFluidState(cell).isEmpty()
+                    || !level.getBlockState(cell.above()).canBeReplaced()) {
+                    free = false;
+                    break;
+                }
+            }
+
+            if (free) {
+                spots.add(first);
+                return;
+            }
+        }
+    }
+
+    private boolean reachThen(ClientLevel level, LocalPlayer player, BlockPos click, BlockPos failKey, Runnable start) {
+        if (this.inReach(player, click)) {
+            this.stopMoving();
+            start.run();
+            return true;
+        }
+
+        if (this.walking) {
+            BlockPos stand = Walker.standFor(level, player, click, Blocks.AIR.defaultBlockState(), this::badStand);
+            if (stand != null && !stand.equals(player.blockPosition()) && this.walkFails.merge(failKey.asLong(), 1, Integer::sum) <= 3) {
+                this.walkTarget = null;
+                this.walkTo(player, stand);
+                return true;
+            }
+
+            this.storageFailed.add(failKey.asLong());
+            return false;
+        }
+
+        return this.planToClick(level, player, List.of(click), pos -> this.storageFailed.add(failKey.asLong()));
+    }
+
+    private boolean withdrawFromStorage(LocalPlayer player, Item item, int amount) {
+        ClientLevel level = this.mc.level;
+        BlockPos chest = level == null ? null : this.coord.chestWith(item, this.storageFailed::contains);
+        if (chest == null) {
+            return false;
+        }
+
+        this.feedback("storage-take-" + item, "Taking " + new ItemStack(item).getHoverName().getString() + " from the shared chests instead of buying", 200);
+        return this.reachThen(level, player, chest, chest, () -> this.storageJob = StorageJob.withdraw(chest, item, amount));
+    }
+
+    private Map<Integer, Item> surplusSlots(LocalPlayer player, boolean finished) {
+        Map<Item, Integer> still = Map.of();
+        if (!finished) {
+            WorldSchematic schematic = this.schematics.getSchematicWorld();
+            if (schematic == null || this.mc.level == null) {
+                return Map.of();
+            }
+
+            still = BuildScan.remainingItems(this.mc.level, schematic, this.coord.tileBoxes(this.schematics.activeBoxes()));
+        }
+
+        return this.leftoverSlots(player, still);
+    }
+
+    private boolean depositSurplus(LocalPlayer player, boolean finished) {
+        ClientLevel level = this.mc.level;
+        if (level == null || this.tick < this.nextSellTick) {
+            return false;
+        }
+
+        Map<Integer, Item> slots = this.surplusSlots(player, finished);
+        if (slots.isEmpty()) {
+            this.nextSellTick = this.tick + 200L;
+            return false;
+        }
+
+        BlockPos chest = this.coord.chestWithRoom(this.storageFailed::contains);
+        if (chest == null) {
+            this.feedback("storage-full", "The shared chests are full, keeping the leftovers", 600);
+            this.nextSellTick = this.tick + 600L;
+            return false;
+        }
+
+        this.feedback("storage-put", "Putting " + slots.size() + " stacks of spare blocks into the shared chests", 200);
+        return this.reachThen(level, player, chest, chest, () -> this.storageJob = StorageJob.deposit(chest, new ArrayList<>(slots.keySet())));
+    }
+
+    private void finishStorageJob(StorageJob.Result result) {
+        BlockPos at = this.storageJob.pos();
+        if (result == StorageJob.Result.DONE) {
+            this.coord.reportStock(at, this.storageJob.free(), this.storageJob.contents());
+        } else if (result == StorageJob.Result.GONE) {
+            this.coord.chestGone(at);
+        } else {
+            this.storageFailed.add(at.asLong());
+        }
+
+        this.storageJob.close(this.mc);
+        this.storageJob = null;
+        this.nextSellTick = this.tick + 40L;
+        this.rescanSoon();
+    }
+
     private boolean startSelling(LocalPlayer player, boolean finished) {
+        if (this.storageOn() && this.coord.storageReady()) {
+            return this.depositSurplus(player, finished);
+        }
+
         if (this.sellLeftovers.get() && this.sell == null && this.tick >= this.nextSellTick) {
             Map<Item, Integer> still = Map.of();
             if (!finished) {
