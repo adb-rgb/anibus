@@ -535,6 +535,8 @@ final class StandPlanner {
                         return false;
                     }
                 }
+            case GO:
+                return true;
             case NEAR:
                 return pos.getCenter().distanceTo(eye) <= this.reach - 0.5 && this.support != null && this.support.possible(pos, eye);
             default:
@@ -740,6 +742,7 @@ final class StandPlanner {
         WATERLOG,
         NEAR,
         BREAK,
-        CLICK;
+        CLICK,
+        GO;
     }
 }

@@ -57,6 +57,7 @@ import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -164,6 +165,12 @@ public final class SchematicBuilderModule extends ClientModule {
     private final Set<Long> storageFailed = new HashSet<>();
     private long storageRetryTick;
     private static final int STORAGE_SEARCH = 10;
+    private static final double CLOSE_ENOUGH = 2.5;
+    private static final double WALK_CLOSER_RANGE = 32.0;
+    private final Map<Long, Integer> closeTries = new HashMap<>();
+    private InventoryCompactor compactor;
+    private long nextTidyTick;
+    private long nextRoutineTidy;
     private final TileCoordinator coord = new TileCoordinator();
     private final Minecraft mc = Minecraft.getInstance();
     private final PlacementManager placement = new PlacementManager(this.mc, (key, message, interval) -> {
@@ -408,6 +415,11 @@ public final class SchematicBuilderModule extends ClientModule {
     protected void onDisable() {
         this.coord.stop();
         SmoothView.setEnabled(false);
+        if (this.compactor != null) {
+            this.compactor.release(this.mc);
+            this.compactor = null;
+        }
+
         if (this.storageJob != null) {
             this.storageJob.close(this.mc);
             this.storageJob = null;
@@ -490,6 +502,10 @@ public final class SchematicBuilderModule extends ClientModule {
         this.storagePlan = null;
         this.storageFailed.clear();
         this.storageRetryTick = 0L;
+        this.closeTries.clear();
+        this.compactor = null;
+        this.nextTidyTick = 0L;
+        this.nextRoutineTidy = 0L;
         this.sell = null;
         this.nextSellTick = 0L;
         this.climber = null;
@@ -920,6 +936,13 @@ public final class SchematicBuilderModule extends ClientModule {
                         if (!this.sell.tick()) {
                             this.sell = null;
                             this.nextSellTick = this.tick + 200L;
+                            this.rescanSoon();
+                        }
+                    } else if (this.compactor != null) {
+                        this.placing = false;
+                        if (this.compactor.tick(this.mc) != InventoryCompactor.Result.RUNNING) {
+                            this.compactor = null;
+                            this.nextTidyTick = this.tick + 200L;
                             this.rescanSoon();
                         }
                     } else if (this.storageJob != null) {
@@ -1382,7 +1405,7 @@ public final class SchematicBuilderModule extends ClientModule {
         if (this.coord.active() && schematic != null && !boxes.isEmpty()) {
             boxes = this.coord.restrict(level, schematic, boxes, player.position(), this.tick);
             if (this.coord.allDone()) {
-                if (this.storageOn() && this.coord.storageReady() && !this.surplusSlots(player, true).isEmpty()) {
+                if (this.storageOn() && this.coord.storageReady() && !this.storageSurplus(player, true).isEmpty()) {
                     this.scan = BuildScan.run(
                         level, schematic, List.of(), pos -> false, pos -> false, this::liquidPending, this.latePhase, this.scaffold, this.craftersDone, false, false, false
                     );
@@ -1501,7 +1524,7 @@ public final class SchematicBuilderModule extends ClientModule {
     private void decide(ClientLevel level, LocalPlayer player) {
         if (this.armed) {
             this.endOfBuild(level, player);
-        } else if (this.setUpStorage(level, player)) {
+        } else if (this.setUpStorage(level, player) || this.storageHousekeeping(level, player)) {
             return;
         } else {
             int layer = this.scan.layer;
@@ -1595,6 +1618,8 @@ public final class SchematicBuilderModule extends ClientModule {
                                                         if (!this.walking || layer == Integer.MAX_VALUE || layer < feet || !this.goUp(level, player)) {
                                                             if (layer == Integer.MAX_VALUE) {
                                                                 this.endOfBuild(level, player);
+                                                            } else if (this.walkCloser(level, player, top)) {
+                                                                this.placing = false;
                                                             } else if (this.tick - this.lastStuckTick >= 60L) {
                                                                 this.lastStuckTick = this.tick;
                                                                 BuildScan.Cell stuck = this.nearestOpen(player, top);
@@ -3406,6 +3431,92 @@ public final class SchematicBuilderModule extends ClientModule {
         }
     }
 
+    private boolean walkCloser(ClientLevel level, LocalPlayer player, int top) {
+        if (this.walking || this.planner != null || this.tick < this.noPlanUntil) {
+            return false;
+        }
+
+        BuildScan.Cell cell = this.nearestOpen(player, top);
+        if (cell == null) {
+            return false;
+        }
+
+        double distance = cell.pos().getCenter().distanceTo(player.getEyePosition());
+        if (distance <= CLOSE_ENOUGH || distance > WALK_CLOSER_RANGE || this.closeTries.merge(cell.pos().asLong(), 1, Integer::sum) > 2) {
+            return false;
+        }
+
+        this.feedback("walk-closer", "Walking closer to " + cell.pos().toShortString() + " to place it", 100);
+        List<StandPlanner.Target> go = new ArrayList<>();
+        go.add(new StandPlanner.Target(cell.pos(), cell.expected(), StandPlanner.Use.GO, CLOSE_ENOUGH));
+        this.startPlanner(level, player, go);
+        return true;
+    }
+
+    private boolean storageHousekeeping(ClientLevel level, LocalPlayer player) {
+        if (this.tick < this.nextTidyTick) {
+            return false;
+        }
+
+        if (this.storageOn() && this.coord.storageReady() && freeSlots(player) <= 2 && this.depositSurplus(player, false)) {
+            return true;
+        }
+
+        boolean crowded = freeSlots(player) <= 4;
+        boolean routine = this.tick >= this.nextRoutineTidy;
+        if (routine) {
+            this.nextRoutineTidy = this.tick + 600L;
+        }
+
+        if ((crowded || routine) && this.mc.screen == null && InventoryCompactor.worthIt(player.getInventory())) {
+            this.stopMoving();
+            this.compactor = new InventoryCompactor();
+            this.feedback("tidy", "Merging split stacks in the inventory", 600);
+            return true;
+        }
+
+        this.nextTidyTick = this.tick + 20L;
+        return false;
+    }
+
+    private Map<Integer, Item> storageSurplus(LocalPlayer player, boolean finished) {
+        WorldSchematic schematic = this.schematics.getSchematicWorld();
+        ClientLevel level = this.mc.level;
+        if (schematic == null || level == null) {
+            return Map.of();
+        }
+
+        Map<Item, Integer> still = finished ? Map.of() : BuildScan.remainingItems(level, schematic, this.coord.tileBoxes(this.schematics.activeBoxes()));
+        Inventory inventory = player.getInventory();
+        Map<Item, List<Integer>> where = new LinkedHashMap<>();
+        Map<Item, Integer> have = new HashMap<>();
+
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (!stack.isEmpty() && stack.getItem() instanceof BlockItem && !Scaffold.item(stack) && !stack.is(Items.CHEST)) {
+                where.computeIfAbsent(stack.getItem(), item -> new ArrayList<>()).add(i);
+                have.merge(stack.getItem(), stack.getCount(), Integer::sum);
+            }
+        }
+
+        Map<Integer, Item> out = new HashMap<>();
+        for (Entry<Item, List<Integer>> entry : where.entrySet()) {
+            int extra = have.get(entry.getKey()) - still.getOrDefault(entry.getKey(), 0);
+            List<Integer> slots = new ArrayList<>(entry.getValue());
+            slots.sort(Comparator.comparingInt(slot -> inventory.getItem(slot).getCount()));
+
+            for (int slot : slots) {
+                int size = inventory.getItem(slot).getCount();
+                if (size <= extra) {
+                    out.put(slot, entry.getKey());
+                    extra -= size;
+                }
+            }
+        }
+
+        return out;
+    }
+
     private boolean storageOn() {
         return this.coord.active() && this.sharedStorage.get();
     }
@@ -3672,27 +3783,13 @@ public final class SchematicBuilderModule extends ClientModule {
         return this.reachThen(level, player, chest, chest, () -> this.storageJob = StorageJob.withdraw(chest, item, amount));
     }
 
-    private Map<Integer, Item> surplusSlots(LocalPlayer player, boolean finished) {
-        Map<Item, Integer> still = Map.of();
-        if (!finished) {
-            WorldSchematic schematic = this.schematics.getSchematicWorld();
-            if (schematic == null || this.mc.level == null) {
-                return Map.of();
-            }
-
-            still = BuildScan.remainingItems(this.mc.level, schematic, this.coord.tileBoxes(this.schematics.activeBoxes()));
-        }
-
-        return this.leftoverSlots(player, still);
-    }
-
     private boolean depositSurplus(LocalPlayer player, boolean finished) {
         ClientLevel level = this.mc.level;
         if (level == null || this.tick < this.nextSellTick) {
             return false;
         }
 
-        Map<Integer, Item> slots = this.surplusSlots(player, finished);
+        Map<Integer, Item> slots = this.storageSurplus(player, finished);
         if (slots.isEmpty()) {
             this.nextSellTick = this.tick + 200L;
             return false;

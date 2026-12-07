@@ -31,6 +31,11 @@ final class StorageJob {
     private int phaseTicks;
     private final Map<Item, Integer> contents = new HashMap<>();
     private int free;
+    private int mergeStep;
+    private int mergeFrom;
+    private int mergeTo;
+    private int mergeClicks;
+    private static final int MAX_MERGE_CLICKS = 30;
 
     private StorageJob(BlockPos pos, List<Integer> put, Item take, int takeLeft) {
         this.pos = pos;
@@ -138,7 +143,37 @@ final class StorageJob {
                     }
                 }
 
-                this.next(4);
+                this.next(5);
+                return StorageJob.Result.RUNNING;
+            case 5:
+                if (!(player.containerMenu instanceof ChestMenu chest)) {
+                    return StorageJob.Result.FAILED;
+                }
+
+                if (this.phaseTicks < CLICK_GAP_TICKS) {
+                    return StorageJob.Result.RUNNING;
+                }
+
+                int chestSize = chest.getRowCount() * 9;
+                if (this.mergeStep == 0) {
+                    int[] pair = this.mergeClicks < MAX_MERGE_CLICKS && chest.getCarried().isEmpty() ? chestPair(chest, chestSize) : null;
+                    if (pair == null) {
+                        this.next(4);
+                        return StorageJob.Result.RUNNING;
+                    }
+
+                    this.mergeFrom = pair[0];
+                    this.mergeTo = pair[1];
+                    this.pickup(mc, player, chest, this.mergeFrom);
+                    this.mergeStep = 1;
+                } else if (this.mergeStep == 1) {
+                    this.pickup(mc, player, chest, this.mergeTo);
+                    this.mergeStep = chest.getCarried().isEmpty() ? 0 : 2;
+                } else {
+                    this.pickup(mc, player, chest, this.mergeFrom);
+                    this.mergeStep = 0;
+                }
+
                 return StorageJob.Result.RUNNING;
             case 4:
                 if (!(player.containerMenu instanceof ChestMenu menu)) {
@@ -174,6 +209,30 @@ final class StorageJob {
         if (player != null && player.containerMenu instanceof ChestMenu) {
             player.closeContainer();
         }
+    }
+
+    private void pickup(Minecraft mc, LocalPlayer player, ChestMenu chest, int slot) {
+        mc.gameMode.handleInventoryMouseClick(chest.containerId, slot, 0, ClickType.PICKUP, player);
+        this.mergeClicks++;
+        this.phaseTicks = 0;
+    }
+
+    private static int[] chestPair(ChestMenu chest, int size) {
+        for (int a = 0; a < size; a++) {
+            ItemStack first = chest.getSlot(a).getItem();
+            if (first.isEmpty() || !first.isStackable() || first.getCount() >= first.getMaxStackSize()) {
+                continue;
+            }
+
+            for (int b = a + 1; b < size; b++) {
+                ItemStack second = chest.getSlot(b).getItem();
+                if (!second.isEmpty() && second.getCount() < second.getMaxStackSize() && ItemStack.isSameItemSameComponents(first, second)) {
+                    return first.getCount() <= second.getCount() ? new int[]{a, b} : new int[]{b, a};
+                }
+            }
+        }
+
+        return null;
     }
 
     private static boolean hasRoomFor(ChestMenu menu, int size, ItemStack stack) {
