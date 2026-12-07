@@ -222,6 +222,11 @@ public final class PlacementManager {
         this.slowdown = 0;
         this.goodInRow = 0;
         this.refusedCount = 0;
+        this.dependencyManager.clearChain();
+    }
+
+    public BlockPos lastPlaced() {
+        return this.dependencyManager.chainPos();
     }
 
     public void tick(PlacementConfig config) {
@@ -639,6 +644,7 @@ public final class PlacementManager {
                 this.failsAt.remove(this.target.pos().asLong());
                 this.reaimed = false;
                 this.placedCount++;
+                this.dependencyManager.chain(this.target.pos(), BlockStateUtil.requiredItem(this.target.expected().state()));
                 if (this.outcome != null) {
                     this.outcome.placed(this.target.pos());
                 }

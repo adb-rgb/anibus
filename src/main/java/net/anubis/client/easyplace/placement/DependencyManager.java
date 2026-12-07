@@ -49,6 +49,34 @@ public final class DependencyManager {
     private double reachSpare;
     private double feetY = Double.NaN;
     private boolean builderEyes;
+    private BlockPos chainPos;
+    private Item chainItem;
+    private static final double CHAIN_RANGE = 8.0;
+    private static final double CHAIN_STEP_COST = 6.0;
+    private static final double CHAIN_SWAP_COST = 8.0;
+
+    public void chain(BlockPos pos, Item item) {
+        this.chainPos = pos.immutable();
+        this.chainItem = item;
+    }
+
+    public void clearChain() {
+        this.chainPos = null;
+        this.chainItem = null;
+    }
+
+    public BlockPos chainPos() {
+        return this.chainPos;
+    }
+
+    private double runScore(BlockPos pos, BlockState expected, BlockPos center, BuildScope scope) {
+        double layer = (pos.getY() - center.getY() + 5) * scope.lowWeight();
+        BlockPos anchor = this.chainPos != null && this.chainPos.closerThan(center, CHAIN_RANGE) ? this.chainPos : center;
+        double run = Math.sqrt(anchor.distSqr(pos)) * CHAIN_STEP_COST;
+        double swap = this.chainItem != null && BlockStateUtil.requiredItem(expected) != this.chainItem ? CHAIN_SWAP_COST : 0.0;
+        return layer + run + swap;
+    }
+
     private static final double BUILDER_SPARE = 0.3;
     private static final double REACH_SPARE = 0.6499999999999999;
     private static final double STEADY_SHIFT = 0.02;
@@ -125,7 +153,7 @@ public final class DependencyManager {
                                             double dist = eyePos.distanceToSqr(new Vec3(x + 0.5, y + 0.5, z + 0.5));
                                             double score = yawDiff * 2.0 + dist * 0.5;
                                             if (scope != null) {
-                                                score = yawDiff * 0.2 - Math.sqrt(dist) * 20.0 + (y - center.getY() + 5) * scope.lowWeight();
+                                                score = this.runScore(pos, expected, center, scope) + yawDiff * 0.05;
                                             }
 
                                             if (lastYawDelta != 0.0F) {

@@ -2079,7 +2079,8 @@ public final class SchematicBuilderModule extends ClientModule {
             }
         }
 
-        open.sort(Comparator.comparingDouble(cellx -> cellx.pos().distToCenterSqr(player.position())));
+        Vec3 focus = this.workFocus(player);
+        open.sort(Comparator.comparingDouble(cellx -> cellx.pos().distToCenterSqr(focus)));
         BlockPos at = player.blockPosition();
 
         for (int i = 0; i < open.size() && i < 16; i++) {
@@ -2104,6 +2105,16 @@ public final class SchematicBuilderModule extends ClientModule {
         }
 
         return false;
+    }
+
+    private BlockPos chainFocus(LocalPlayer player) {
+        BlockPos last = this.placement.lastPlaced();
+        return last != null && last.closerToCenterThan(player.position(), 24.0) ? last : null;
+    }
+
+    private Vec3 workFocus(LocalPlayer player) {
+        BlockPos last = this.chainFocus(player);
+        return last != null ? last.getCenter() : player.position();
     }
 
     private boolean badStand(BlockPos pos) {
@@ -2267,7 +2278,7 @@ public final class SchematicBuilderModule extends ClientModule {
     }
 
     private void startPlanner(ClientLevel level, LocalPlayer player, List<StandPlanner.Target> targets) {
-        Vec3 at = player.position();
+        Vec3 at = this.workFocus(player);
         targets.sort(
             Comparator.<StandPlanner.Target>comparingInt(target -> target.pos().getY()).thenComparingDouble(target -> target.pos().distToCenterSqr(at))
         );
@@ -2317,6 +2328,7 @@ public final class SchematicBuilderModule extends ClientModule {
                     }
                 }
             )
+            .focus(this.chainFocus(player))
             .falls(!this.fallsNext ? 0.0 : (player.getHealth() >= 18.0F ? 8.0 : (player.getHealth() >= 15.0F ? 5.0 : 0.0)));
         this.planWithFalls = this.fallsNext;
         this.fallsNext = false;

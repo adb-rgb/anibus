@@ -65,6 +65,8 @@ final class StandPlanner {
     private final StandPlanner.Exact exact;
     private final StandPlanner.Support support;
     private double maxFall;
+    private BlockPos focus;
+    private static final double FOCUS_COST = 1.5;
     private final int maxFeetY;
     private final AABB around;
     private final AABB targetBox;
@@ -226,6 +228,11 @@ final class StandPlanner {
         return out.toString();
     }
 
+    StandPlanner focus(BlockPos pos) {
+        this.focus = pos;
+        return this;
+    }
+
     StandPlanner falls(double blocks) {
         this.maxFall = blocks;
         return this;
@@ -274,7 +281,8 @@ final class StandPlanner {
                     if (target != null) {
                         double value = this.countFrom(spot, planned) * 2.0
                             - node.cost()
-                            - (needsProp && this.bridgeTargets.containsKey(target.pos().asLong()) ? 8.0 : 0.0);
+                            - (needsProp && this.bridgeTargets.containsKey(target.pos().asLong()) ? 8.0 : 0.0)
+                            - (this.focus != null ? Math.sqrt(spot.distSqr(this.focus)) * FOCUS_COST : 0.0);
                         if (this.firstCost < 0.0) {
                             this.firstCost = node.cost();
                         }
