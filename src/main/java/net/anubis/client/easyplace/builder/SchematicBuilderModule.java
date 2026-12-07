@@ -35,6 +35,7 @@ import net.anubis.client.module.ClientModule;
 import net.anubis.client.module.ModuleCategory;
 import net.anubis.client.module.ModuleRegistry;
 import net.anubis.client.module.impl.donutmacros.AhPurchase;
+import net.anubis.client.easyplace.coord.TileCoordinator;
 import net.anubis.client.module.impl.donutmacros.DonutSell;
 import net.anubis.client.module.setting.BooleanSetting;
 import net.anubis.client.module.setting.NumberSetting;
@@ -143,6 +144,15 @@ public final class SchematicBuilderModule extends ClientModule {
     private final BooleanSetting eat = this.addSetting("eat", new BooleanSetting("Eat When Hungry", true));
     private final NumberSetting tickDelay = this.addSetting("tick-delay", new NumberSetting("Tick Delay", 1.0F, 0.0F, 10.0F).step(1.0F));
     private final BooleanSetting chatFeedback = this.addSetting("chat-feedback", new BooleanSetting("Chat Feedback", true));
+    private final BooleanSetting coordinate = this.addSetting("coordinate", new BooleanSetting("Share Build With Other Instances", false));
+    private final StringSetting coordAddress = this.addSetting(
+        "coord-address", new StringSetting("Coordinator Address", "127.0.0.1:25599").hint("host:port of the Anubis coordinator")
+    );
+    private final StringSetting coordSession = this.addSetting(
+        "coord-session", new StringSetting("Coordinator Session", "build").hint("same name on every instance of this build")
+    );
+    private final NumberSetting coordTileSize = this.addSetting("coord-tile", new NumberSetting("Tile Size", 8.0F, 4.0F, 32.0F).step(1.0F));
+    private final TileCoordinator coord = new TileCoordinator();
     private final Minecraft mc = Minecraft.getInstance();
     private final PlacementManager placement = new PlacementManager(this.mc, (key, message, interval) -> {
         if (key.startsWith("missing-item-") || key.startsWith("unsupported-")) {
@@ -332,6 +342,17 @@ public final class SchematicBuilderModule extends ClientModule {
                     this.resetState();
                     this.snapshotInventory(this.mc.player);
                     this.placement.start();
+                    if (this.coordinate.get()) {
+                        try {
+                            this.coord.start(this.coordAddress.get(), this.coordSession.get(), this.mc.getUser().getName(), this.coordTileSize.getInt());
+                            this.say(ModuleChat.body().text("Sharing this build through the coordinator at " + this.coordAddress.get() + "."));
+                        } catch (RuntimeException e) {
+                            this.say(ModuleChat.body().warn("Bad Coordinator Address").text(", use host:port like 127.0.0.1:25599."));
+                            this.requestDisable();
+                            return;
+                        }
+                    }
+
                     this.walking = this.walk.get() && BaritoneCompat.canWalk();
                     if (this.walk.get() && !this.walking) {
                         this.say(ModuleChat.body().warn("Baritone not found").text(", walking with the builder's own planner."));
@@ -372,6 +393,7 @@ public final class SchematicBuilderModule extends ClientModule {
 
     @Override
     protected void onDisable() {
+        this.coord.stop();
         if (this.purchase != null) {
             this.purchase.cancel();
         }
@@ -788,6 +810,7 @@ public final class SchematicBuilderModule extends ClientModule {
         ClientLevel level = this.mc.level;
         if (player != null && level != null && this.mc.gameMode != null) {
             this.tick++;
+            this.coord.tick(this.tick, this.purchase != null);
             if (level != this.seenLevel) {
                 if (this.seenLevel != null) {
                     this.restartAfterRejoin();
@@ -1309,6 +1332,28 @@ public final class SchematicBuilderModule extends ClientModule {
         }
 
         this.placedAtScan = this.placement.placedCount();
+        if (this.coord.active() && schematic != null && !boxes.isEmpty()) {
+            boxes = this.coord.restrict(level, schematic, boxes, player.position(), this.tick);
+            if (this.coord.allDone()) {
+                ModuleChat.Body body = ModuleChat.body().good("Shared build finished").text(", every tile is done.");
+                if (this.spent > 0L) {
+                    body.text(" Spent $").value(AhPurchase.money(this.spent)).text(".");
+                }
+
+                this.say(body);
+                this.scan = null;
+                this.requestDisable();
+                return;
+            }
+
+            if (boxes == null) {
+                this.scan = null;
+                this.placing = false;
+                this.feedback("coord-wait", this.coord.status(), 100);
+                return;
+            }
+        }
+
         if (schematic != null && !boxes.isEmpty()) {
             AABB body = player.getBoundingBox().inflate(0.05);
             this.scan = BuildScan.run(
@@ -1973,6 +2018,10 @@ public final class SchematicBuilderModule extends ClientModule {
             this.requestDisable();
             return true;
         } else {
+            if (!this.coordLock(item)) {
+                return false;
+            }
+
             this.stopMoving();
             this.purchaseItem = item;
             this.purchaseNeed = this.mc.player == null ? amount : count(this.mc.player, item) + amount;
@@ -1997,6 +2046,8 @@ public final class SchematicBuilderModule extends ClientModule {
                     this.say(ModuleChat.body().warn("Max Total Spend reached").text(", stopping."));
                     this.requestDisable();
                     return true;
+                } else if (!this.coordLock(Items.GLASS)) {
+                    return false;
                 } else {
                     this.stopMoving();
                     this.purchaseItem = null;
@@ -2013,6 +2064,19 @@ public final class SchematicBuilderModule extends ClientModule {
         }
     }
 
+    private boolean coordLock(Item item) {
+        TileCoordinator.Lock lock = this.coord.lockItem(item, this.tick);
+        if (lock == TileCoordinator.Lock.BUSY) {
+            this.feedback(
+                "coord-lock",
+                this.coord.lockOwner() + " is buying " + new ItemStack(item).getHoverName().getString() + " right now, building on and buying later",
+                200
+            );
+        }
+
+        return lock == TileCoordinator.Lock.GRANTED;
+    }
+
     private long remainingBudget() {
         if (this.spendLimit <= 0L) {
             return 0L;
@@ -2026,6 +2090,7 @@ public final class SchematicBuilderModule extends ClientModule {
         AhPurchase.Status status = this.purchase.status();
         if (status != AhPurchase.Status.RUNNING) {
             this.spent = this.spent + this.purchase.spent();
+            this.coord.reportBought(this.purchaseItem != null ? this.purchaseItem : Items.GLASS, this.purchase.boughtItems());
             if (this.purchaseItem != null) {
                 this.bought.merge(this.purchaseItem, this.purchase.boughtItems(), Integer::sum);
             } else {
@@ -2803,8 +2868,30 @@ public final class SchematicBuilderModule extends ClientModule {
         }
     }
 
+    private void resetTileState() {
+        this.armed = false;
+        this.verified = false;
+        this.latePhase = false;
+        this.retriedDeferred = false;
+        this.relaxTried = false;
+        this.leftoversAdopted = false;
+        this.deferred.clear();
+        this.tries.clear();
+        this.walkFails.clear();
+        this.clickFailed.clear();
+        this.scan = null;
+        this.rescanSoon();
+    }
+
     private void finishBuild(ClientLevel level, LocalPlayer player) {
         if (!this.flipLevers.get() || !this.flipLevers(level, player)) {
+            if (this.coord.active() && this.coord.tile() != null) {
+                this.feedback("coord-tile", "Tile " + this.coord.tile() + " is finished, asking the coordinator for the next one", 1);
+                this.coord.finishTile();
+                this.resetTileState();
+                return;
+            }
+
             if (!this.startSelling(player, true)) {
                 int held = (int)this.scan.missing.stream().filter(cell -> this.scan.waiting.contains(cell.pos().asLong())).count();
                 int left = this.scan.missing.size() - held;

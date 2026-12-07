@@ -1,0 +1,26 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+group = 'net.anubis'
+version = '1.0'
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 21
+    it.options.encoding = 'UTF-8'
+}
+
+application {
+    mainClass = 'net.anubis.coordinator.CoordinatorServer'
+}
+
+base {
+    archivesName = 'anubis-coordinator'
+}
+
+jar {
+    manifest {
+        attributes 'Main-Class': 'net.anubis.coordinator.CoordinatorServer'
+    }
+}

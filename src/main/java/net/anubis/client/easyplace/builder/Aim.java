@@ -1,6 +1,5 @@
 package net.anubis.client.easyplace.builder;
 
-import java.util.Random;
 import net.anubis.client.easyplace.mixin.AccessorMouseHandler;
 import net.anubis.client.easyplace.util.PlacementUtil;
 import net.fabricmc.api.EnvType;
@@ -36,7 +35,6 @@ public final class Aim {
     private static final float SETTLED = 0.6F;
     private static final float RETARGET = 25.0F;
     private static Aim.Motion motion;
-    private static final Random HAND = new Random();
     public static final float HAND_TURN = 22.0F;
 
     private Aim() {
@@ -227,6 +225,11 @@ public final class Aim {
         return step <= 0.0F ? degrees : Math.round(degrees / step) * step;
     }
 
+    static float walk(Minecraft mc, float yaw, float maxStep) {
+        LocalPlayer player = mc.player;
+        return player == null ? 0.0F : turn(mc, yaw, Humanize.walkPitch(player.getXRot()), maxStep);
+    }
+
     public static float turn(Minecraft mc, float yaw, float pitch, float maxStep) {
         LocalPlayer player = mc.player;
         if (player == null) {
@@ -341,13 +344,13 @@ public final class Aim {
             float dy = Mth.wrapDegrees(yaw - yaw0);
             float dp = pitch - pitch0;
             double distance = Math.hypot(dy, dp);
-            double seconds = (0.07 + 0.055 * Math.log(1.0 + distance / 3.0) / Math.log(2.0)) * Math.exp(Aim.HAND.nextGaussian() * 0.22);
+            double seconds = (0.07 + 0.055 * Math.log(1.0 + distance / 3.0) / Math.log(2.0)) * Math.exp(Humanize.gaussian() * 0.22);
             int ticks = (int)Math.max(Math.ceil(distance * 1.9 / maxStep), (double)Math.max(1L, Math.round(seconds * 20.0)));
-            double miss = distance > 6.0 ? Aim.HAND.nextGaussian() * 0.045 : 0.0;
+            double miss = distance > 6.0 ? Humanize.gaussian() * 0.045 : 0.0;
             double scatter = Math.min(1.2, distance * 0.015);
-            float endYaw = (float)(yaw0 + dy * (1.0 + miss) + Aim.HAND.nextGaussian() * scatter);
-            float endPitch = (float)(pitch0 + dp * (1.0 + miss) + Aim.HAND.nextGaussian() * scatter * 0.7);
-            float bend = (float)(Aim.HAND.nextGaussian() * 0.06);
+            float endYaw = (float)(yaw0 + dy * (1.0 + miss) + Humanize.gaussian() * scatter);
+            float endPitch = (float)(pitch0 + dp * (1.0 + miss) + Humanize.gaussian() * scatter * 0.7);
+            float bend = (float)(Humanize.gaussian() * 0.06);
             return new Aim.Motion(yaw0, pitch0, endYaw, endPitch, yaw0 + dy, pitch, bend, ticks);
         }
 
