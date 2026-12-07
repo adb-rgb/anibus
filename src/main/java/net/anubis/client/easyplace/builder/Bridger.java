@@ -171,7 +171,7 @@ final class Bridger {
                         return Bridger.Result.FAILED;
                     }
 
-                    float turnLeft = Aim.turn(mc, (float)Math.toDegrees(Math.atan2(-dx, dz)), 30.0F, 22.0F);
+                    float turnLeft = Aim.walk(mc, (float)Math.toDegrees(Math.atan2(-dx, dz)), 16.0F);
                     mc.options.keyUp.setDown(turnLeft < 30.0F);
                     break;
                 default:

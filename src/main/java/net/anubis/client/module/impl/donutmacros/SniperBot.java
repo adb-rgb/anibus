@@ -69,6 +69,8 @@ final class SniperBot {
     private final MacroWorker worker;
     private final Gui gui;
     private final SnipeTarget target;
+    private String searchSuffix = "";
+    private boolean estimated;
     private final long refreshMs;
     private final long settleMs;
     private final long budget;
@@ -239,7 +241,105 @@ final class SniperBot {
         }
     }
 
+    private List<double[]> scanListings(String suffix) {
+        this.searchSuffix = suffix;
+        this.openAuction();
+        this.ensureSort();
+        List<double[]> found = new ArrayList<>();
+
+        for (int page = 0; page < 3; page++) {
+            this.settle();
+            List<ItemStack> stacks = this.worker.call(Gui::containerNow);
+            for (int i = 0; i < 45 && i < stacks.size(); i++) {
+                ItemStack stack = stacks.get(i);
+                if (!stack.isEmpty() && this.target.matches(stack)) {
+                    double total = ServerText.askingPrice(stack);
+                    if (total > 0.0) {
+                        found.add(new double[]{Math.max(1, stack.getCount()), total});
+                    }
+                }
+            }
+
+            int next = nextPageSlot(stacks);
+            if (next < 0 || !this.worker.call(SniperBot::auctionOpenNow)) {
+                break;
+            }
+
+            this.worker.call(() -> {
+                LocalPlayer player = Gui.mc().player;
+                Gui.mc().gameMode.handleInventoryMouseClick(player.containerMenu.containerId, next, 0, ClickType.PICKUP, player);
+                return null;
+            });
+            this.worker.sleep(400L);
+        }
+
+        found.sort((a, b) -> Double.compare(a[1] / a[0], b[1] / b[0]));
+        return found;
+    }
+
+    private void chooseSearchMode() {
+        this.estimated = true;
+        int needed = this.wantItems - this.boughtItems;
+        if (needed > 10) {
+            try {
+                double single = 0.0;
+                int covered = 0;
+                for (double[] listing : this.scanListings("")) {
+                    if (covered >= needed) {
+                        break;
+                    }
+
+                    int take = (int)Math.min(listing[0], needed - covered);
+                    single += listing[1] / listing[0] * take;
+                    covered += take;
+                }
+
+                if (covered < needed) {
+                    single = Double.MAX_VALUE;
+                }
+
+                double stacked = 0.0;
+                covered = 0;
+                boolean allowed = true;
+                for (double[] listing : this.scanListings(" stack")) {
+                    if (covered >= needed) {
+                        break;
+                    }
+
+                    if (Math.round(listing[1]) > this.target.maxPrice) {
+                        allowed = false;
+                        break;
+                    }
+
+                    stacked += listing[1];
+                    covered += (int)listing[0];
+                }
+
+                boolean useStack = allowed && covered >= needed && stacked <= single && (this.budget <= 0L || this.spent + this.wrongSpent + Math.round(stacked) <= this.budget);
+                this.searchSuffix = useStack ? " stack" : "";
+                this.say(
+                    ModuleChat.body()
+                        .text("Estimate for ")
+                        .value(needed)
+                        .text("x ")
+                        .name(this.target.describe())
+                        .text(": single $")
+                        .value(single == Double.MAX_VALUE ? "n/a" : ServerText.shortMoney(single))
+                        .text(", stack $")
+                        .value(allowed && covered >= needed ? ServerText.shortMoney(stacked) : "n/a")
+                        .text(useStack ? ", buying stacks." : ", buying singles.")
+                );
+            } catch (AuctionHouse.Problem problem) {
+                this.searchSuffix = "";
+            }
+        }
+    }
+
     private void snipe() {
+        if (this.wantItems > 0 && !this.estimated) {
+            this.chooseSearchMode();
+        }
+
         this.openAuction();
         this.ensureSort();
         this.pageKey = Long.MIN_VALUE;
@@ -296,7 +396,7 @@ final class SniperBot {
         }
 
         long sentAt = System.currentTimeMillis();
-        this.gui.command("ah " + this.target.search);
+        this.gui.command("ah " + this.target.search + this.searchSuffix);
         if (!this.worker.waitFor(SniperBot::auctionOpenNow, 10000L)) {
             String screen = this.worker
                 .call(
@@ -305,7 +405,7 @@ final class SniperBot {
                         : Gui.mc().screen.getClass().getSimpleName() + " '" + ServerText.normalize(Gui.mc().screen.getTitle()) + "'"
                 );
             String said = this.noteAt >= sentAt ? this.note : "";
-            LOGGER.info("[Anubis] AH did not open for '/ah {}': {}, server said '{}'", this.target.search, screen, said);
+            LOGGER.info("[Anubis] AH did not open for '/ah {}{}': {}, server said '{}'", this.target.search, this.searchSuffix, screen, said);
             throw new AuctionHouse.Problem("The AH did not open" + (said.isEmpty() ? "" : " (server: " + said + ")"));
         } else {
             this.worker.waitFor(() -> {

@@ -125,7 +125,7 @@ final class Climber {
                             this.next(1);
                         }
                     } else {
-                        float off = Aim.turn(mc, (float)Math.toDegrees(Math.atan2(-dx, dz)), player.getXRot(), 22.0F);
+                        float off = Aim.walk(mc, (float)Math.toDegrees(Math.atan2(-dx, dz)), 16.0F);
                         mc.options.keyUp.setDown(off < 30.0F);
                         if (this.phaseTicks > 40) {
                             mc.options.keyUp.setDown(false);

@@ -131,7 +131,7 @@ final class Hop {
                     double aside = this.spot.getX() != this.from.getX() ? Math.abs(cz) : Math.abs(cx);
                     boolean level = this.floor - pos.y <= 0.55 && aside < 0.25;
                     if (!level && (!(Math.abs(cx) < 0.15) || !(Math.abs(cz) < 0.15)) && (player.onGround() || this.ticks <= 10)) {
-                        float off = Aim.turn(mc, (float)Math.toDegrees(Math.atan2(-cx, cz)), player.getXRot(), 22.0F);
+                        float off = Aim.walk(mc, (float)Math.toDegrees(Math.atan2(-cx, cz)), 16.0F);
                         mc.options.keyUp.setDown(off < 30.0F);
                         mc.options.keyJump.setDown(false);
                         return Hop.Result.RUNNING;
@@ -140,9 +140,9 @@ final class Hop {
                     this.centered = true;
                 }
 
-                float off = Aim.turn(mc, (float)Math.toDegrees(Math.atan2(-dx, dz)), player.getXRot(), 22.0F);
+                float off = Aim.walk(mc, (float)Math.toDegrees(Math.atan2(-dx, dz)), 16.0F);
                 boolean moving = player.getDeltaMovement().horizontalDistanceSqr() > 4.0E-4;
-                mc.options.keySprint.setDown(this.sprint && !over && off < 10.0F);
+                mc.options.keySprint.setDown(this.sprint && !over && off < 10.0F && Math.hypot(dx, dz) > 1.1);
                 boolean push = (!over || !landed) && (this.through || Math.hypot(dx, dz) > 0.3 || !moving || !landed);
                 if (this.slow) {
                     boolean down = player.onGround() && pos.y < this.floor + 0.05 && Math.hypot(dx, dz) < 0.45;
